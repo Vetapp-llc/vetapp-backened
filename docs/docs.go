@@ -937,6 +937,39 @@ const docTemplate = `{
                 }
             }
         },
+        "/owner/home-reminders": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "owner"
+                ],
+                "summary": "Home procedure reminders across the owner's pets",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "array",
+                            "items": {
+                                "$ref": "#/definitions/internal_handlers.HomeReminderItem"
+                            }
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/owner/pet-transfers": {
             "get": {
                 "security": [
@@ -1195,6 +1228,43 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "owner"
+                ],
+                "summary": "Owner removes a pet from the app (record is kept)",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Pet ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.MessageResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
                         "schema": {
                             "$ref": "#/definitions/internal_handlers.ErrorResponse"
                         }
@@ -1968,6 +2038,51 @@ const docTemplate = `{
                     },
                     "429": {
                         "description": "Too Many Requests",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/owner/pets/{id}/trial": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "owner"
+                ],
+                "summary": "Start the pet's free trial month",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Pet ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.StartTrialResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
                         "schema": {
                             "$ref": "#/definitions/internal_handlers.ErrorResponse"
                         }
@@ -4570,6 +4685,7 @@ const docTemplate = `{
             "type": "object",
             "required": [
                 "date",
+                "id",
                 "name",
                 "petId",
                 "petName",
@@ -4577,6 +4693,10 @@ const docTemplate = `{
             ],
             "properties": {
                 "date": {
+                    "type": "string"
+                },
+                "id": {
+                    "description": "procedure id",
                     "type": "string"
                 },
                 "name": {
@@ -4587,6 +4707,14 @@ const docTemplate = `{
                 },
                 "petName": {
                     "type": "string"
+                },
+                "procedure": {
+                    "description": "the full record, as the history endpoint shows it",
+                    "allOf": [
+                        {
+                            "$ref": "#/definitions/internal_handlers.OwnerProcedureItem"
+                        }
+                    ]
                 },
                 "type": {
                     "type": "string"
@@ -4939,6 +5067,17 @@ const docTemplate = `{
                 "start_date": {
                     "description": "defaults to today",
                     "type": "string"
+                },
+                "times": {
+                    "description": "Times are the dose times (\"HH:MM\"), one per dose. Optional: evenly\nspread defaults are used when omitted.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "times_per_day": {
+                    "description": "TimesPerDay is the number of doses a day (1–6, default 1).",
+                    "type": "integer"
                 }
             }
         },
@@ -5382,10 +5521,13 @@ const docTemplate = `{
                 "active",
                 "days",
                 "done",
+                "done_today",
                 "end_date",
                 "id",
                 "name",
-                "start_date"
+                "start_date",
+                "times",
+                "times_per_day"
             ],
             "properties": {
                 "active": {
@@ -5401,6 +5543,10 @@ const docTemplate = `{
                         "type": "string"
                     }
                 },
+                "done_today": {
+                    "description": "marks made today (Georgia)",
+                    "type": "integer"
+                },
                 "end_date": {
                     "type": "string"
                 },
@@ -5412,6 +5558,54 @@ const docTemplate = `{
                 },
                 "start_date": {
                     "type": "string"
+                },
+                "times": {
+                    "description": "\"HH:MM\", one per dose",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "times_per_day": {
+                    "type": "integer"
+                }
+            }
+        },
+        "internal_handlers.HomeReminderItem": {
+            "type": "object",
+            "required": [
+                "end_date",
+                "id",
+                "name",
+                "pet_id",
+                "pet_name",
+                "start_date",
+                "times"
+            ],
+            "properties": {
+                "end_date": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "pet_id": {
+                    "type": "string"
+                },
+                "pet_name": {
+                    "type": "string"
+                },
+                "start_date": {
+                    "type": "string"
+                },
+                "times": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -5423,6 +5617,7 @@ const docTemplate = `{
             ],
             "properties": {
                 "email": {
+                    "description": "Email is the sign-in identifier: an email address, or — when it has\nno \"@\" — the account's personal ID (memberlogin_members.last_name).",
                     "type": "string"
                 },
                 "password": {
@@ -5839,6 +6034,13 @@ const docTemplate = `{
                 "subscriptionStatus": {
                     "description": "\"active\", \"expired\", \"unregistered\"",
                     "type": "string"
+                },
+                "trialAvailable": {
+                    "description": "TrialAvailable: the pet can still start its free month (see\nStartTrial); TrialDays is that month's length.",
+                    "type": "boolean"
+                },
+                "trialDays": {
+                    "type": "integer"
                 },
                 "uuid": {
                     "type": "string"
@@ -7063,6 +7265,22 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "status": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.StartTrialResponse": {
+            "type": "object",
+            "required": [
+                "expiry",
+                "message"
+            ],
+            "properties": {
+                "expiry": {
+                    "description": "Expiry is the last day of the trial, YYYY-MM-DD.",
+                    "type": "string"
+                },
+                "message": {
                     "type": "string"
                 }
             }

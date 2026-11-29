@@ -103,6 +103,7 @@ func (h *ProcedureFileHandler) ownsPet(r *http.Request, petID string) bool {
 	var count int64
 	h.db.Model(&models.Pet{}).
 		Where("id = ? AND TRIM(uuid) = ?", petID, personalID).
+		Where(notHiddenForOwner, personalID).
 		Count(&count)
 	return count > 0
 }

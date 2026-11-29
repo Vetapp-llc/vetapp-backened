@@ -53,6 +53,10 @@ type OwnerPetDetail struct {
 	Castrated  bool                     `json:"castrated" validate:"required"`
 	Code       string                   `json:"code" validate:"required"`
 	Categories []ProcedureCategoryCount `json:"categories"`
+	// TrialAvailable: the pet can still start its free month (see
+	// StartTrial); TrialDays is that month's length.
+	TrialAvailable bool `json:"trialAvailable"`
+	TrialDays      int  `json:"trialDays"`
 }
 
 // OwnerCreatePetRequest is the request body for an owner adding a pet.
@@ -146,12 +150,17 @@ type OwnerDiseaseItem struct {
 }
 
 // CalendarItem is an upcoming procedure grouped by date.
+//
+// `ID` and `Procedure` let the app show the record's details inline on
+// the calendar instead of navigating to the pet's history.
 type CalendarItem struct {
-	Date    string `json:"date" validate:"required"`
-	PetID   string `json:"petId" validate:"required"`
-	PetName string `json:"petName" validate:"required"`
-	Type    string `json:"type" validate:"required"`
-	Name    string `json:"name" validate:"required"`
+	ID        string              `json:"id" validate:"required"` // procedure id
+	Date      string              `json:"date" validate:"required"`
+	PetID     string              `json:"petId" validate:"required"`
+	PetName   string              `json:"petName" validate:"required"`
+	Type      string              `json:"type" validate:"required"`
+	Name      string              `json:"name" validate:"required"`
+	Procedure *OwnerProcedureItem `json:"procedure"` // the full record, as the history endpoint shows it
 }
 
 // OwnerVisit is an appointment as seen by the owner.
@@ -322,8 +331,10 @@ func ownerPersonalID(r *http.Request) string {
 // verifyPetOwnership checks that the pet belongs to the authenticated owner.
 func (h *OwnerPortalHandler) verifyPetOwnership(petID string, ownerID string) (*models.Pet, error) {
 	var pet models.Pet
-	// TRIM: some legacy pets.uuid values carry stray spaces.
-	err := h.db.Where("id = ? AND TRIM(uuid) = ?", petID, ownerID).First(&pet).Error
+	// TRIM: some legacy pets.uuid values carry stray spaces. A pet the
+	// owner removed from the app is treated as not theirs.
+	err := h.db.Where("id = ? AND TRIM(uuid) = ?", petID, ownerID).
+		Where(notHiddenForOwner, ownerID).First(&pet).Error
 	return &pet, err
 }
 
@@ -345,7 +356,7 @@ func (h *OwnerPortalHandler) ListPets(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var pets []models.Pet
-	h.db.Where("TRIM(uuid) = ?", personalID).Order("id DESC").Find(&pets)
+	h.db.Where("TRIM(uuid) = ?", personalID).Where(notHiddenForOwner, personalID).Order("id DESC").Find(&pets)
 
 	items := make([]OwnerPetItem, len(pets))
 	for i, p := range pets {
@@ -377,12 +388,14 @@ func (h *OwnerPortalHandler) GetPet(w http.ResponseWriter, r *http.Request) {
 	petID := strconv.Itoa(int(pet.ID))
 
 	detail := OwnerPetDetail{
-		OwnerPetItem: petToOwnerItem(*pet),
-		UUID:         pet.UUID,
-		Vet:          pet.Vet,
-		Castrated:    pet.Cast != "",
-		Code:         pet.Code,
-		Categories:   buildPetCategories(h.db, petID),
+		OwnerPetItem:   petToOwnerItem(*pet),
+		UUID:           pet.UUID,
+		Vet:            pet.Vet,
+		Castrated:      pet.Cast != "",
+		Code:           pet.Code,
+		Categories:     buildPetCategories(h.db, petID),
+		TrialAvailable: trialAvailable(h.db, *pet),
+		TrialDays:      trialDays,
 	}
 
 	writeJSON(w, http.StatusOK, detail)
@@ -896,7 +909,7 @@ func (h *OwnerPortalHandler) Calendar(w http.ResponseWriter, r *http.Request) {
 
 	// Get all owner's pet IDs
 	var pets []models.Pet
-	h.db.Where("TRIM(uuid) = ?", personalID).Find(&pets)
+	h.db.Where("TRIM(uuid) = ?", personalID).Where(notHiddenForOwner, personalID).Find(&pets)
 
 	petIDs := make([]string, len(pets))
 	petNames := make(map[string]string)
@@ -933,14 +946,27 @@ func (h *OwnerPortalHandler) Calendar(w http.ResponseWriter, r *http.Request) {
 	h.db.Where("uuid IN ? AND date2 >= ?", petIDs, today).
 		Order("date2 ASC").Find(&procs)
 
+	rawVetIDs := make([]string, 0, len(procs))
+	rawClinicCodes := make([]string, 0, len(procs))
+	for _, p := range procs {
+		rawVetIDs = append(rawVetIDs, p.VetName)
+		rawClinicCodes = append(rawClinicCodes, p.SK)
+	}
+	vetNames := h.resolveVetNames(rawVetIDs)
+	clinicNames := h.resolveClinicNames(rawClinicCodes)
+
 	items := make([]CalendarItem, len(procs))
-	for i, p := range procs {
+	for i := range procs {
+		p := &procs[i]
+		detail := buildOwnerProcedureItem(p, vetNames, clinicNames)
 		items[i] = CalendarItem{
-			Date:    p.Date2,
-			PetID:   p.UUID,
-			PetName: petNames[p.UUID],
-			Type:    strconv.Itoa(p.TP),
-			Name:    p.TPName,
+			ID:        strconv.Itoa(int(p.ID)),
+			Date:      p.Date2,
+			PetID:     p.UUID,
+			PetName:   petNames[p.UUID],
+			Type:      strconv.Itoa(p.TP),
+			Name:      p.TPName,
+			Procedure: &detail,
 		}
 	}
 
@@ -1219,6 +1245,19 @@ func (h *OwnerPortalHandler) CreateProcedure(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
+	// Microchip (tp 115): the record carries the chip number in `coment`
+	// and, as in the clinic form (vet/addprocedure4.php), also becomes
+	// the pet's chip number and implant date.
+	chipNumber := ""
+	if req.TP == 115 {
+		chipNumber = strings.TrimSpace(req.Coment)
+		if chipNumber != "" && !onlyDigits(chipNumber) {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "chip must be digits"})
+			return
+		}
+		req.Coment = chipNumber
+	}
+
 	// Auto-populate the human-readable procedure name when the client
 	// didn't send one. Without this, owner-added records show up as raw
 	// numeric tp ("1", "3", …) in the history list.
@@ -1265,7 +1304,17 @@ func (h *OwnerPortalHandler) CreateProcedure(w http.ResponseWriter, r *http.Requ
 		Phone: "0", // unpaid — owner records don't go through clinic billing
 	}
 
-	if err := h.db.Create(&proc).Error; err != nil {
+	err = h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&proc).Error; err != nil {
+			return err
+		}
+		if chipNumber == "" {
+			return nil
+		}
+		return tx.Model(&models.Pet{}).Where("id = ?", pet.ID).
+			Updates(map[string]interface{}{"chip": chipNumber, "chipd": req.Date}).Error
+	})
+	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create procedure"})
 		return
 	}

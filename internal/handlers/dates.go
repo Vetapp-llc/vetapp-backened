@@ -79,8 +79,17 @@ func normalizeSpecies(s string) string {
 	case "other", "სხვა":
 		return "სხვა"
 	}
-	return strings.TrimSpace(s)
+	// Free text (the owner typed the species, e.g. "კურდღელი"): kept as
+	// entered, trimmed and capped so a paste can't fill the column.
+	t := []rune(strings.TrimSpace(s))
+	if len(t) > maxSpeciesRunes {
+		t = []rune(strings.TrimSpace(string(t[:maxSpeciesRunes])))
+	}
+	return string(t)
 }
+
+// maxSpeciesRunes caps a free-text species.
+const maxSpeciesRunes = 50
 
 func normalizeSex(s string) string {
 	switch strings.ToLower(strings.TrimSpace(s)) {
