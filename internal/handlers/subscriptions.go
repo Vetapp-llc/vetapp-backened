@@ -412,8 +412,26 @@ func (h *SubscriptionHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to verify order"})
 			return
 		}
+		if st.OrderID != sub.OrderID {
+			log.Warn("ipay_callback_order_mismatch")
+			writeJSON(w, http.StatusConflict, ErrorResponse{Error: "payment requires reconciliation"})
+			return
+		}
 		transID = st.TransID
-		success = st.Status == "success" || st.Status == "CAPTURED" || st.Status == "PAID" || st.Status == "completed"
+		switch strings.ToLower(st.Status) {
+		case "success", "captured", "paid", "completed":
+			success = true
+			if !matchesIPayAmount(sub, st, os.Getenv("IPAY_REQUIRE_VERIFIED_AMOUNT") == "true") {
+				log.Warn("ipay_callback_amount_unverified")
+				writeJSON(w, http.StatusConflict, ErrorResponse{Error: "payment requires reconciliation"})
+				return
+			}
+		case "error", "failed", "rejected", "declined", "canceled", "cancelled", "expired":
+			// Confirmed terminal failure.
+		default:
+			writeJSON(w, http.StatusOK, MessageResponse{Message: "payment pending"})
+			return
+		}
 	}
 	if !success {
 		// Conditional update — only if we still see status='pending'.
@@ -492,6 +510,24 @@ func matchesBOGOrder(order models.Subscription, payment *services.BOGOrderStatus
 	return err == nil && expected > 0 && expected == received && payment.Currency == currency &&
 		payment.OrderID == order.OrderID &&
 		(order.GatewayReference == "" || payment.ExternalOrder == order.GatewayReference)
+}
+
+func matchesIPayAmount(order models.Subscription, payment *services.OrderStatus, requireAmount bool) bool {
+	if payment.Amount == "" && payment.Currency == "" {
+		// Older authenticated iPay responses omit the price. Keep legacy
+		// settlements compatible until the merchant confirms both fields.
+		return !requireAmount
+	}
+	currency := strings.TrimSpace(order.Currency)
+	if currency == "" {
+		currency = "GEL"
+	}
+	expected, err := moneyMinorUnits(order.Amount)
+	if err != nil {
+		return false
+	}
+	received, err := moneyMinorUnits(payment.Amount)
+	return err == nil && expected > 0 && expected == received && payment.Currency == currency
 }
 
 func moneyMinorUnits(amount string) (int64, error) {
@@ -651,6 +687,15 @@ func (h *SubscriptionHandler) AppleVerify(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	if txInfo.Environment != "Production" && txInfo.Environment != "Sandbox" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "receipt environment mismatch"})
+		return
+	}
+	if err := services.CheckAppleRefund(h.db.WithContext(r.Context()), txInfo); err != nil {
+		writeAppleRefundError(w, err)
+		return
+	}
+
 	// The package is the one whose apple_product_id is the receipt's
 	// productId — never the client's word, which would let a cheap
 	// receipt buy an expensive package. An explicit package_id must agree.
@@ -717,6 +762,12 @@ func (h *SubscriptionHandler) AppleVerify(w http.ResponseWriter, r *http.Request
 	}
 
 	err = h.db.Transaction(func(tx *gorm.DB) error {
+		if err := services.LockAppleTransaction(tx, txInfo); err != nil {
+			return err
+		}
+		if err := services.CheckAppleRefund(tx, txInfo); err != nil {
+			return err
+		}
 		if err := lockOwnedPet(tx, req.PetID, claims.PersonalID()); err != nil {
 			return err
 		}
@@ -733,6 +784,10 @@ func (h *SubscriptionHandler) AppleVerify(w http.ResponseWriter, r *http.Request
 					ELSE ? END`, expiry, expiry),
 			}).Error
 	})
+	if errors.Is(err, services.ErrRefundedAppleTransaction) {
+		writeAppleRefundError(w, err)
+		return
+	}
 	if err != nil && h.db.Where("order_id = ? AND provider = 'apple'", txInfo.TransactionID).First(&existing).Error == nil {
 		// A simultaneous retry of this transaction won the insert.
 		if strings.TrimSpace(existing.UUID) == formatUint(req.PetID) {

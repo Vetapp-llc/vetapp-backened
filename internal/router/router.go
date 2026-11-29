@@ -160,6 +160,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	// Subscription packages (public), callback (public webhook)
 	r.Get("/api/subscriptions/packages", subHandler.Packages)
 	r.Post("/api/subscriptions/callback", subHandler.Callback)
+	r.Post("/api/subscriptions/apple-notifications", subHandler.AppleNotification)
 
 	// Public pet profile (no auth — used by QR code scanning)
 	r.Get("/api/subscriptions/return", subHandler.Return)

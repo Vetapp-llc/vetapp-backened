@@ -157,10 +157,11 @@ func (s *IPayService) CreateOrder(token string, amount string, petID uint, retur
 // the request body that iPay sends to our webhook is treated as a
 // notification, not as authoritative.
 type OrderStatus struct {
-	OrderID   string `json:"order_id"`
-	Status    string `json:"status"`
-	TransID   string `json:"transaction_id"`
-	IndAmount string `json:"ind_amount"`
+	OrderID  string `json:"order_id"`
+	Status   string `json:"status"`
+	TransID  string `json:"transaction_id"`
+	Amount   string
+	Currency string
 }
 
 // GetOrderStatus fetches the order details directly from iPay using a
@@ -188,7 +189,7 @@ func (s *IPayService) GetOrderStatus(orderID string) (*OrderStatus, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("ipay status status %d", resp.StatusCode)
+		return nil, fmt.Errorf("ipay status returned HTTP %d", resp.StatusCode)
 	}
 
 	var raw struct {
@@ -200,6 +201,12 @@ func (s *IPayService) GetOrderStatus(orderID string) (*OrderStatus, error) {
 			TransID string `json:"transaction_id"`
 		} `json:"payment_method"`
 		TransactionID string `json:"transaction_id"` // top-level fallback
+		PurchaseUnits []struct {
+			Amount struct {
+				Value    json.Number `json:"value"`
+				Currency string      `json:"currency_code"`
+			} `json:"amount"`
+		} `json:"purchase_units"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode status: %w", err)
@@ -214,9 +221,13 @@ func (s *IPayService) GetOrderStatus(orderID string) (*OrderStatus, error) {
 		tid = raw.TransactionID
 	}
 
-	return &OrderStatus{
-		OrderID: raw.OrderID,
-		Status:  status,
-		TransID: tid,
-	}, nil
+	out := &OrderStatus{OrderID: raw.OrderID, Status: status, TransID: tid}
+	if len(raw.PurchaseUnits) > 1 {
+		return nil, fmt.Errorf("unexpected purchase units")
+	}
+	if len(raw.PurchaseUnits) == 1 {
+		out.Amount = raw.PurchaseUnits[0].Amount.Value.String()
+		out.Currency = raw.PurchaseUnits[0].Amount.Currency
+	}
+	return out, nil
 }
