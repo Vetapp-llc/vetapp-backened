@@ -46,6 +46,54 @@ type TransferPetResponse struct {
 	RequestID     uint   `json:"request_id"`
 }
 
+// HomeReminderItem is one home procedure the app should remind about.
+type HomeReminderItem struct {
+	ID        uint     `json:"id" validate:"required"`
+	PetID     string   `json:"pet_id" validate:"required"`
+	PetName   string   `json:"pet_name" validate:"required"`
+	Name      string   `json:"name" validate:"required"`
+	StartDate string   `json:"start_date" validate:"required"`
+	EndDate   string   `json:"end_date" validate:"required"`
+	Times     []string `json:"times" validate:"required"`
+}
+
+// HidePet removes a pet from the owner's app. The pets row and its
+// history stay in the database (clinics still see them); the pet only
+// disappears from this owner's lists, calendar and reminders.
+// @Summary Owner removes a pet from the app (record is kept)
+// @Tags owner
+// @Produce json
+// @Security BearerAuth
+// @Param id path int true "Pet ID"
+// @Success 200 {object} MessageResponse
+// @Failure 404 {object} ErrorResponse
+// @Router /owner/pets/{id} [delete]
+func (h *OwnerPortalHandler) HidePet(w http.ResponseWriter, r *http.Request) {
+	personalID := ownerPersonalID(r)
+	pet, err := h.verifyPetOwnership(chi.URLParam(r, "id"), personalID)
+	if err != nil || personalID == "" {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
+		return
+	}
+	err = h.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockOwnedPet(tx, pet.ID, personalID); err != nil {
+			return err
+		}
+		return tx.Exec(`INSERT INTO owner_hidden_pets (pet_id, owner_personal_id) VALUES (?, ?)
+			ON CONFLICT (pet_id, owner_personal_id) DO NOTHING`, pet.ID, personalID).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
+		return
+	}
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to remove pet"})
+		return
+	}
+	middleware.RequestLogger(r).Info("owner_pet_hidden", "pet_id", pet.ID)
+	writeJSON(w, http.StatusOK, MessageResponse{Message: "pet removed"})
+}
+
 // findTransferRecipient applies the transfer rules to a personal ID and
 // writes the error response itself when they fail.
 func (h *OwnerPortalHandler) findTransferRecipient(w http.ResponseWriter, r *http.Request, callerID, raw string) (models.User, bool) {
@@ -190,4 +238,57 @@ func (h *OwnerPortalHandler) TransferPet(w http.ResponseWriter, r *http.Request)
 	writeJSON(w, http.StatusAccepted, TransferPetResponse{
 		Message: "pending", RecipientName: strings.TrimSpace(recipient.FirstName), RequestID: request.ID,
 	})
+}
+
+// HomeReminders lists the home procedures that are running or still to
+// come for all of the owner's pets, with the times of day they're due,
+// so the app can schedule local reminders.
+// @Summary Home procedure reminders across the owner's pets
+// @Tags owner
+// @Produce json
+// @Security BearerAuth
+// @Success 200 {array} HomeReminderItem
+// @Failure 401 {object} ErrorResponse
+// @Router /owner/home-reminders [get]
+func (h *OwnerPortalHandler) HomeReminders(w http.ResponseWriter, r *http.Request) {
+	personalID := ownerPersonalID(r)
+	if personalID == "" {
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "unauthorized"})
+		return
+	}
+	var pets []models.Pet
+	h.db.Where("TRIM(uuid) = ?", personalID).Where(notHiddenForOwner, personalID).Find(&pets)
+	items := []HomeReminderItem{}
+	if len(pets) == 0 {
+		writeJSON(w, http.StatusOK, items)
+		return
+	}
+	petIDs := make([]string, len(pets))
+	petNames := make(map[string]string, len(pets))
+	for i, p := range pets {
+		id := strconv.Itoa(int(p.ID))
+		petIDs[i] = id
+		petNames[id] = p.Name
+	}
+
+	var list []models.HomeProcedure
+	h.db.Where("puuid IN ?", petIDs).Order("date ASC, id ASC").Find(&list)
+	schedules := h.homeSchedules(list)
+	today := todayGeorgia()
+	for _, hp := range list {
+		it := homeItem(hp, nil, today, schedules[hp.ID])
+		if it.EndDate == "" || it.EndDate < today {
+			continue
+		}
+		items = append(items, HomeReminderItem{
+			ID:        hp.ID,
+			PetID:     hp.PetID,
+			PetName:   petNames[hp.PetID],
+			Name:      hp.Name,
+			StartDate: it.StartDate,
+			EndDate:   it.EndDate,
+			Times:     it.Times,
+		})
+	}
+	writeJSON(w, http.StatusOK, items)
 }

@@ -384,6 +384,13 @@ func (h *SubscriptionHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to verify order"})
 			return
 		}
+		switch st.Status {
+		case "created", "processing", "blocked":
+			// A later callback may report that the order was paid. Keep
+			// it pending so that callback can still activate the pet.
+			writeJSON(w, http.StatusOK, MessageResponse{Message: "payment pending"})
+			return
+		}
 		success = h.bogService.IsPaid(st.Status)
 
 	default:

@@ -89,7 +89,9 @@ func NewAuthHandler(db *gorm.DB, authService *services.AuthService, smsService *
 // --- Request/Response types ---
 
 type LoginRequest struct {
-	Email    string `json:"email" validate:"required,email"`
+	// Email is the sign-in identifier: an email address, or — when it has
+	// no "@" — the account's personal ID (memberlogin_members.last_name).
+	Email    string `json:"email" validate:"required"`
 	Password string `json:"password" validate:"required,min=1"`
 }
 
@@ -216,7 +218,7 @@ func toUserResponse(u models.User) UserResponse {
 
 // --- Handlers ---
 
-// Login authenticates a user with email + password.
+// Login authenticates a user with email (or personal ID) + password.
 // @Summary Login
 // @Tags auth
 // @Accept json
@@ -235,37 +237,47 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Find user by email
-	var user models.User
+	// The identifier is an email, or a personal ID when it has no "@".
 	// Only active accounts may sign in. A removed vet keeps a row (with
-	// status F) and several legacy rows can share one address; without
-	// the status filter the lowest id won, disabled or not.
-	// Case-insensitive: phone keyboards capitalise the first letter.
-	if err := h.db.Where("LOWER(TRIM(email)) = LOWER(TRIM(?)) AND status = ?", req.Email, "T").
-		Order("last_login DESC NULLS LAST, id DESC").First(&user).Error; err != nil {
-		log.Warn("login_failed", "email", req.Email, "reason", "user_not_found")
+	// status F) and several legacy rows can share one address or ID;
+	// without the status filter the lowest id won, disabled or not.
+	// Email is case-insensitive: phone keyboards capitalise the first
+	// letter.
+	identifier := strings.TrimSpace(req.Email)
+	if identifier == "" {
+		// Never look up by an empty personal ID: accounts without one
+		// (admins, legacy rows) would all match.
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "email is required"})
+		return
+	}
+	q := h.db.Where("status = ?", "T")
+	if strings.Contains(identifier, "@") {
+		q = q.Where("LOWER(TRIM(email)) = LOWER(?)", identifier)
+	} else {
+		q = q.Where("TRIM(last_name) = ?", identifier)
+	}
+	var candidates []models.User
+	if err := q.Order("last_login DESC NULLS LAST, id DESC").Limit(5).Find(&candidates).Error; err != nil || len(candidates) == 0 {
+		log.Warn("login_failed", "reason", "user_not_found")
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "invalid credentials", Code: codeInvalidCredentials})
 		return
 	}
 
-	// Verify password — prefer bcrypt, fall back to legacy AES.
-	// On a successful AES verification, backfill bcrypt so this user
-	// migrates off the reversible scheme on their next login.
+	// The first candidate whose password matches wins. An email normally
+	// matches one active row; a personal ID can match several (e.g. an
+	// owner account and a clinic account of the same person).
+	var user models.User
 	authed := false
-	if user.PasswordHash != "" && h.authService.VerifyBcrypt(user.PasswordHash, req.Password) {
-		authed = true
-	} else if len(user.Password) > 0 && h.authService.VerifyLegacyAES(user.Password, req.Password) {
-		authed = true
-		if hash, err := h.authService.HashPassword(req.Password); err == nil {
-			if err := h.db.Model(&user).Update("password_hash", hash).Error; err != nil {
-				log.Warn("login_bcrypt_backfill_failed", "user_id", user.ID, "error", err)
-			}
+	for _, c := range candidates {
+		if h.checkPassword(log, &c, req.Password) {
+			user, authed = c, true
+			break
 		}
 	}
 	if !authed {
 		// Generic 401 — never distinguish "user has corrupt ciphertext"
 		// or "wrong password" so attackers can't enumerate accounts.
-		log.Warn("login_failed", "email", req.Email, "reason", "invalid_password")
+		log.Warn("login_failed", "reason", "invalid_password")
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "invalid credentials", Code: codeInvalidCredentials})
 		return
 	}
@@ -273,7 +285,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	// Generate token pair
 	tokens, err := h.authService.GenerateTokenPair(&user)
 	if err != nil {
-		log.Error("login_failed", "email", req.Email, "reason", "token_generation", "error", err)
+		log.Error("login_failed", "reason", "token_generation", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to generate tokens"})
 		return
 	}
@@ -282,12 +294,30 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	now := time.Now()
 	h.db.Model(&user).Update("last_login", now)
 
-	log.Info("login_success", "email", req.Email, "user_id", user.ID, "clinic", user.Zip)
+	log.Info("login_success", "user_id", user.ID, "clinic", user.Zip)
 
 	writeJSON(w, http.StatusOK, LoginResponse{
 		AccessToken:  tokens.AccessToken,
 		RefreshToken: tokens.RefreshToken,
 	})
+}
+
+// checkPassword verifies a sign-in password for one account — bcrypt
+// first, then the legacy AES scheme. A successful AES check backfills a
+// bcrypt hash so the account migrates off the reversible scheme.
+func (h *AuthHandler) checkPassword(log *slog.Logger, user *models.User, password string) bool {
+	if user.PasswordHash != "" && h.authService.VerifyBcrypt(user.PasswordHash, password) {
+		return true
+	}
+	if len(user.Password) == 0 || !h.authService.VerifyLegacyAES(user.Password, password) {
+		return false
+	}
+	if hash, err := h.authService.HashPassword(password); err == nil {
+		if err := h.db.Model(user).Update("password_hash", hash).Error; err != nil {
+			log.Warn("login_bcrypt_backfill_failed", "user_id", user.ID, "error", err)
+		}
+	}
+	return true
 }
 
 // Register creates a new user account.

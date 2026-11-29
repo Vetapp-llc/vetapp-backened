@@ -109,16 +109,24 @@ definitions:
     properties:
       date:
         type: string
+      id:
+        description: procedure id
+        type: string
       name:
         type: string
       petId:
         type: string
       petName:
         type: string
+      procedure:
+        allOf:
+        - $ref: '#/definitions/internal_handlers.OwnerProcedureItem'
+        description: the full record, as the history endpoint shows it
       type:
         type: string
     required:
     - date
+    - id
     - name
     - petId
     - petName
@@ -370,6 +378,16 @@ definitions:
       start_date:
         description: defaults to today
         type: string
+      times:
+        description: |-
+          Times are the dose times ("HH:MM"), one per dose. Optional: evenly
+          spread defaults are used when omitted.
+        items:
+          type: string
+        type: array
+      times_per_day:
+        description: TimesPerDay is the number of doses a day (1–6, default 1).
+        type: integer
     required:
     - days
     - name
@@ -695,6 +713,9 @@ definitions:
         items:
           type: string
         type: array
+      done_today:
+        description: marks made today (Georgia)
+        type: integer
       end_date:
         type: string
       id:
@@ -703,18 +724,58 @@ definitions:
         type: string
       start_date:
         type: string
+      times:
+        description: '"HH:MM", one per dose'
+        items:
+          type: string
+        type: array
+      times_per_day:
+        type: integer
     required:
     - active
     - days
     - done
+    - done_today
     - end_date
     - id
     - name
     - start_date
+    - times
+    - times_per_day
+    type: object
+  internal_handlers.HomeReminderItem:
+    properties:
+      end_date:
+        type: string
+      id:
+        type: integer
+      name:
+        type: string
+      pet_id:
+        type: string
+      pet_name:
+        type: string
+      start_date:
+        type: string
+      times:
+        items:
+          type: string
+        type: array
+    required:
+    - end_date
+    - id
+    - name
+    - pet_id
+    - pet_name
+    - start_date
+    - times
     type: object
   internal_handlers.LoginRequest:
     properties:
       email:
+        description: |-
+          Email is the sign-in identifier: an email address, or — when it has
+          no "@" — the account's personal ID (memberlogin_members.last_name).
         type: string
       password:
         minLength: 1
@@ -992,6 +1053,13 @@ definitions:
       subscriptionStatus:
         description: '"active", "expired", "unregistered"'
         type: string
+      trialAvailable:
+        description: |-
+          TrialAvailable: the pet can still start its free month (see
+          StartTrial); TrialDays is that month's length.
+        type: boolean
+      trialDays:
+        type: integer
       uuid:
         type: string
       vet:
@@ -1880,6 +1948,17 @@ definitions:
     - last_name
     - phone
     - status
+    type: object
+  internal_handlers.StartTrialResponse:
+    properties:
+      expiry:
+        description: Expiry is the last day of the trial, YYYY-MM-DD.
+        type: string
+      message:
+        type: string
+    required:
+    - expiry
+    - message
     type: object
   internal_handlers.TransferPetRequest:
     properties:
@@ -2774,6 +2853,26 @@ paths:
       summary: Owner calendar (upcoming procedures)
       tags:
       - owner
+  /owner/home-reminders:
+    get:
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            items:
+              $ref: '#/definitions/internal_handlers.HomeReminderItem'
+            type: array
+        "401":
+          description: Unauthorized
+          schema:
+            $ref: '#/definitions/internal_handlers.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Home procedure reminders across the owner's pets
+      tags:
+      - owner
   /owner/pet-transfers:
     get:
       produces:
@@ -2877,6 +2976,29 @@ paths:
       tags:
       - owner
   /owner/pets/{id}:
+    delete:
+      parameters:
+      - description: Pet ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/internal_handlers.MessageResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/internal_handlers.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Owner removes a pet from the app (record is kept)
+      tags:
+      - owner
     get:
       parameters:
       - description: Pet ID
@@ -3427,6 +3549,34 @@ paths:
       security:
       - BearerAuth: []
       summary: Request transfer of a pet to another owner
+      tags:
+      - owner
+  /owner/pets/{id}/trial:
+    post:
+      parameters:
+      - description: Pet ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            $ref: '#/definitions/internal_handlers.StartTrialResponse'
+        "404":
+          description: Not Found
+          schema:
+            $ref: '#/definitions/internal_handlers.ErrorResponse'
+        "409":
+          description: Conflict
+          schema:
+            $ref: '#/definitions/internal_handlers.ErrorResponse'
+      security:
+      - BearerAuth: []
+      summary: Start the pet's free trial month
       tags:
       - owner
   /owner/transfer-recipient:
