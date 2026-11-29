@@ -3,23 +3,28 @@ package handlers
 import (
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
-	"vetapp-backend/internal/middleware"
 	"vetapp-backend/internal/models"
 
+	"encoding/json"
+	"errors"
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
+	"os"
 )
 
 // PublicHandler handles unauthenticated public endpoints.
 type PublicHandler struct {
-	db *gorm.DB
+	db         *gorm.DB
+	rateSecret string
 }
 
 // NewPublicHandler creates a new PublicHandler.
-func NewPublicHandler(db *gorm.DB) *PublicHandler {
-	return &PublicHandler{db: db}
+func NewPublicHandler(db *gorm.DB, rateSecret string) *PublicHandler {
+	return &PublicHandler{db: db, rateSecret: rateSecret}
 }
 
 // --- Response types ---
@@ -31,7 +36,6 @@ type PublicPetInfo struct {
 	Species   string  `json:"species"`
 	Breed     string  `json:"breed"`
 	Sex       string  `json:"sex"`
-	Chip      string  `json:"chip"`
 	Birth     *string `json:"birth"`
 	Color     string  `json:"color"`
 	Castrated bool    `json:"castrated"`
@@ -52,15 +56,6 @@ type PublicPetResponse struct {
 	// load the history.
 	ShareToken string `json:"share_token,omitempty"`
 }
-
-// PIN guessing limits: per client IP, and overall — lookups made through
-// the web app's server all arrive from Vercel, and X-Forwarded-For can
-// be forged, so the global cap is what bounds a determined attacker
-// (120/min against ~1M PINs, each live for an hour).
-var (
-	publicCodeLimiter       = middleware.NewRateLimiter(10, time.Minute)
-	publicCodeGlobalLimiter = middleware.NewRateLimiter(120, time.Minute)
-)
 
 // procedureTypeNames maps TP codes to canonical Georgian display names.
 //
@@ -102,6 +97,7 @@ var procedureTypeNames = map[int]string{
 // @Failure 404 {object} ErrorResponse
 // @Router /public/pets/{id} [get]
 func (h *PublicHandler) GetPet(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	pet, ok := h.sharedPet(r)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
@@ -134,50 +130,74 @@ func (h *PublicHandler) sharedPet(r *http.Request) (models.Pet, bool) {
 // @Failure 404 {object} ErrorResponse
 // @Router /public/pets/code/{code} [get]
 func (h *PublicHandler) LookupByCode(w http.ResponseWriter, r *http.Request) {
-	if !publicCodeLimiter.Allow(r.RemoteAddr) || !publicCodeGlobalLimiter.Allow("all") {
-		wait := max(publicCodeLimiter.RetryAfter(r.RemoteAddr), publicCodeGlobalLimiter.RetryAfter("all"))
-		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{
-			Error: "too many attempts", Code: codeRateLimited, RetryAfter: int(wait.Seconds()) + 1,
-		})
+	if !allowRate(w, r, h.db, h.rateSecret, "public-pin-peer", r.RemoteAddr, 10, time.Minute) {
 		return
 	}
-	code := chi.URLParam(r, "code")
-	if len(code) != 6 {
+	w.Header().Set("Cache-Control", "private, no-store")
+	var code string
+	if r.Method == http.MethodPost {
+		var input struct {
+			Code string `json:"code"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&input); err != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid PIN"})
+			return
+		}
+		code = input.Code
+	} else {
+		if os.Getenv("DISABLE_LEGACY_SHARE_TRANSPORT") == "true" {
+			writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
+			return
+		}
+		code = chi.URLParam(r, "code")
+	}
+	if len(code) != 6 || strings.IndexFunc(code, func(r rune) bool { return r < '0' || r > '9' }) >= 0 {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
 
-	var pin struct {
-		PetID     uint
-		ExpiresAt time.Time
-	}
-	h.db.Raw(`SELECT pet_id, expires_at FROM pet_share_tokens WHERE token = ? AND kind = 'pin' AND expires_at > NOW()`, code).
-		Scan(&pin)
+	const activePIN = "SELECT pet_id, expires_at FROM pet_share_tokens WHERE token = ? AND kind = 'pin' AND expires_at > NOW()"
 	var pet models.Pet
-	if pin.PetID == 0 || h.db.First(&pet, pin.PetID).Error != nil {
+	var token string
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var pin struct {
+			PetID     uint
+			ExpiresAt time.Time
+		}
+		if err := tx.Raw(activePIN, code).Take(&pin).Error; err != nil {
+			return err
+		}
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&pet, pin.PetID).Error; err != nil {
+			return err
+		}
+		// The transfer may have run while we were waiting for the row lock.
+		if err := tx.Raw(activePIN+" AND pet_id = ?", code, pet.ID).Take(&pin).Error; err != nil {
+			return err
+		}
+		grant, err := newLinkToken(tx, pet.ID, pin.ExpiresAt)
+		if err != nil {
+			return err
+		}
+		token = grant.Token
+		return nil
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
-	// The page loads the history with a link token that lives as long
-	// as the PIN.
-	grant, err := newLinkToken(h.db, pet.ID, pin.ExpiresAt)
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "lookup failed"})
 		return
 	}
-
-	h.writePetProfile(w, pet, grant.Token)
+	h.writePetProfile(w, pet, token)
 }
 
 // PublicProcedureItem is a single procedure in the public view.
 type PublicProcedureItem struct {
-	ID        string `json:"id"`
-	Date      string `json:"date"`
-	NextDate  string `json:"nextDate,omitempty"`
-	Name      string `json:"name,omitempty"`
-	Diagnosis string `json:"diagnosis,omitempty"`
-	Notes     string `json:"notes,omitempty"`
-	VetName   string `json:"vetName,omitempty"`
+	ID       string `json:"id"`
+	Date     string `json:"date"`
+	NextDate string `json:"nextDate,omitempty"`
+	Name     string `json:"name,omitempty"`
 }
 
 // GetPetProcedures returns public procedure list for a pet, filtered by tp.
@@ -191,6 +211,7 @@ type PublicProcedureItem struct {
 // @Failure 404 {object} ErrorResponse
 // @Router /public/pets/{id}/procedures [get]
 func (h *PublicHandler) GetPetProcedures(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Cache-Control", "private, no-store")
 	pet, ok := h.sharedPet(r)
 	if !ok {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
@@ -203,15 +224,14 @@ func (h *PublicHandler) GetPetProcedures(w http.ResponseWriter, r *http.Request)
 	// Special case: tp=999 returns allergies
 	if tpStr == "999" {
 		var allergies []models.Allergy
-		h.db.Where("uuid = ?", petID).Order("id DESC").Find(&allergies)
+		h.db.Where("uuid = ?", petID).Order("id DESC").Limit(100).Find(&allergies)
 
 		items := make([]PublicProcedureItem, 0, len(allergies))
 		for _, a := range allergies {
 			items = append(items, PublicProcedureItem{
-				ID:    strconv.Itoa(int(a.ID)),
-				Date:  a.Date,
-				Name:  a.Name,
-				Notes: "",
+				ID:   strconv.Itoa(int(a.ID)),
+				Date: a.Date,
+				Name: a.Name,
 			})
 		}
 		writeJSON(w, http.StatusOK, items)
@@ -224,18 +244,15 @@ func (h *PublicHandler) GetPetProcedures(w http.ResponseWriter, r *http.Request)
 	}
 
 	var procs []models.Procedure
-	query.Order("date DESC, id DESC").Find(&procs)
+	query.Order("date DESC, id DESC").Limit(100).Find(&procs)
 
 	items := make([]PublicProcedureItem, 0, len(procs))
 	for _, p := range procs {
 		item := PublicProcedureItem{
-			ID:        strconv.Itoa(int(p.ID)),
-			Date:      p.Date,
-			NextDate:  p.Date2,
-			Name:      p.Vac,
-			Diagnosis: p.Diagn,
-			Notes:     p.Nout,
-			VetName:   p.PName,
+			ID:       strconv.Itoa(int(p.ID)),
+			Date:     p.Date,
+			NextDate: p.Date2,
+			Name:     p.Vac,
 		}
 		items = append(items, item)
 	}
@@ -256,7 +273,6 @@ func (h *PublicHandler) writePetProfile(w http.ResponseWriter, pet models.Pet, s
 		Species:   pet.Pet,
 		Breed:     pet.Variety,
 		Sex:       pet.Sex,
-		Chip:      pet.Chip,
 		Color:     pet.Color,
 		Castrated: pet.Cast != "",
 	}

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/go-chi/chi/v5"
 	chimw "github.com/go-chi/chi/v5/middleware"
 
 	"vetapp-backend/internal/services"
@@ -32,10 +33,13 @@ func Logger(next http.Handler) http.Handler {
 
 		next.ServeHTTP(wrapped, r)
 
-		// Build log attributes
+		pattern := "<unmatched>"
+		if route := chi.RouteContext(r.Context()); route != nil && route.RoutePattern() != "" {
+			pattern = route.RoutePattern()
+		}
 		attrs := []slog.Attr{
 			slog.String("method", r.Method),
-			slog.String("path", r.URL.Path),
+			slog.String("route", pattern),
 			slog.Int("status", wrapped.statusCode),
 			slog.Int64("duration_ms", time.Since(start).Milliseconds()),
 			slog.String("ip", r.RemoteAddr),

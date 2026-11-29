@@ -422,18 +422,27 @@ func (h *PetHandler) Update(w http.ResponseWriter, r *http.Request) {
 	set(&pet.ChipDate, req.ChipDate)
 	set(&pet.Cast, req.Cast)
 	set(&pet.CastDate, req.CastDate)
-	set(&pet.UUID, req.UUID)
-	set(&pet.FirstName, req.FirstName)
-	set(&pet.Phone, req.Phone)
-	set(&pet.Email, req.Email)
+	// Older clients echo the owner fields. Accept unchanged values but
+	// reserve changes to ownership and contact data for the owner flow.
+	for _, field := range []struct {
+		requested *string
+		current   string
+	}{
+		{req.UUID, pet.UUID},
+		{req.FirstName, pet.FirstName},
+		{req.Phone, pet.Phone},
+		{req.Email, pet.Email},
+	} {
+		if field.requested != nil && strings.TrimSpace(*field.requested) != strings.TrimSpace(field.current) {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "owner details cannot be changed from the pet editor"})
+			return
+		}
+	}
 	pet.Pet, pet.Sex = normalizeSpecies(pet.Pet), normalizeSex(pet.Sex)
 
 	switch {
 	case pet.Name == "":
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "name is required"})
-		return
-	case pet.UUID == "":
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "owner personal ID is required"})
 		return
 	}
 	for _, d := range []string{pet.Date, pet.ChipDate, pet.CastDate} {
@@ -452,7 +461,7 @@ func (h *PetHandler) Update(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.db.Model(&pet).Select("name", "pet", "sex", "variety", "color", "date", "chip", "chipd",
-		"cast", "castdate", "uuid", "first_name", "phone", "email").Updates(&pet).Error; err != nil {
+		"cast", "castdate").Updates(&pet).Error; err != nil {
 		log.Error("pet_update_failed", "pet_id", id, "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update pet"})
 		return

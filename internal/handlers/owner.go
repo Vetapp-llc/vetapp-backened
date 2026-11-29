@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strconv"
 	"strings"
@@ -16,12 +17,13 @@ import (
 
 // OwnerPortalHandler handles owner-facing (mobile app) endpoints.
 type OwnerPortalHandler struct {
-	db *gorm.DB
+	db         *gorm.DB
+	rateSecret string
 }
 
 // NewOwnerPortalHandler creates a new OwnerPortalHandler.
-func NewOwnerPortalHandler(db *gorm.DB) *OwnerPortalHandler {
-	return &OwnerPortalHandler{db: db}
+func NewOwnerPortalHandler(db *gorm.DB, rateSecret string) *OwnerPortalHandler {
+	return &OwnerPortalHandler{db: db, rateSecret: rateSecret}
 }
 
 // --- Response types ---
@@ -858,7 +860,19 @@ func (h *OwnerPortalHandler) GenerateCode(w http.ResponseWriter, r *http.Request
 		return
 	}
 
-	pin, err := issueSharePIN(h.db, pet.ID)
+	var pin ShareTokenResponse
+	err = h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := lockOwnedPet(tx, pet.ID, personalID); err != nil {
+			return err
+		}
+		var err error
+		pin, err = issueSharePIN(tx, pet.ID)
+		return err
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to generate code"})
 		return
@@ -884,7 +898,19 @@ func (h *OwnerPortalHandler) ShareLink(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
-	link, err := shareLink(h.db, pet.ID)
+	var link ShareTokenResponse
+	err = h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := lockOwnedPet(tx, pet.ID, ownerPersonalID(r)); err != nil {
+			return err
+		}
+		var err error
+		link, err = shareLink(tx, pet.ID)
+		return err
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create share link"})
 		return

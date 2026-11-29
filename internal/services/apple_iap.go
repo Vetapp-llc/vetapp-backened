@@ -72,6 +72,8 @@ type AppleTransactionInfo struct {
 	InAppOwnershipType string `json:"inAppOwnershipType"`
 	Environment        string `json:"environment"`
 	SignedDate         int64  `json:"signedDate"`
+	AppAccountToken    string `json:"appAccountToken"`
+	RevocationDate     int64  `json:"revocationDate"`
 }
 
 // VerifyAppleJWS verifies a StoreKit 2 JWS signed transaction.

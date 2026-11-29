@@ -2,9 +2,11 @@ package middleware
 
 import (
 	"context"
+	"gorm.io/gorm"
 	"net/http"
 	"strings"
 
+	"vetapp-backend/internal/models"
 	"vetapp-backend/internal/services"
 )
 
@@ -16,7 +18,7 @@ const UserClaimsKey contextKey = "user_claims"
 // Auth creates JWT authentication middleware.
 // It extracts the token from the Authorization header, validates it,
 // and stores the claims in the request context.
-func Auth(authService *services.AuthService) func(http.Handler) http.Handler {
+func Auth(db *gorm.DB, authService *services.AuthService) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			// Get token from Authorization header
@@ -35,7 +37,17 @@ func Auth(authService *services.AuthService) func(http.Handler) http.Handler {
 
 			// Validate token
 			claims, err := authService.ValidateAccessToken(parts[1])
+			if err != nil || (claims.GroupID == models.RoleAdmin && authService.AdminMFARequired(claims.UserID) && !claims.MFA) {
+				http.Error(w, `{"error":"invalid or expired token"}`, http.StatusUnauthorized)
+				return
+			}
+
+			active, err := services.SessionActive(db.WithContext(r.Context()), claims)
 			if err != nil {
+				http.Error(w, `{"error":"session service unavailable"}`, http.StatusServiceUnavailable)
+				return
+			}
+			if !active {
 				http.Error(w, `{"error":"invalid or expired token"}`, http.StatusUnauthorized)
 				return
 			}

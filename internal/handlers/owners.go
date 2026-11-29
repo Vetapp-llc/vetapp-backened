@@ -173,7 +173,7 @@ func (h *OwnerHandler) Get(w http.ResponseWriter, r *http.Request) {
 	if err := h.db.Where("TRIM(uuid) IN ?", []string{personalID, trimmedID}).
 		Order("id DESC").Limit(200).Find(&pets).Error; err != nil || len(pets) == 0 {
 		log := middleware.RequestLogger(r)
-		log.Warn("owner_not_found", "personal_id", personalID)
+		log.Warn("owner_not_found")
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "owner not found"})
 		return
 	}

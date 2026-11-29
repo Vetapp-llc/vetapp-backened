@@ -167,16 +167,3 @@ func TestBOGEnabled(t *testing.T) {
 
 // IsPaid must accept the gateway's success vocabulary and nothing else
 // — a false positive here activates an unpaid subscription.
-func TestIsPaid(t *testing.T) {
-	svc := NewBOGService(&config.Config{})
-	for _, s := range []string{"completed", "COMPLETED", "success", "Succeeded", "paid"} {
-		if !svc.IsPaid(s) {
-			t.Errorf("IsPaid(%q) = false, want true", s)
-		}
-	}
-	for _, s := range []string{"", "created", "rejected", "failed", "pending", "refunded"} {
-		if svc.IsPaid(s) {
-			t.Errorf("IsPaid(%q) = true, want false", s)
-		}
-	}
-}

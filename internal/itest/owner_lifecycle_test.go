@@ -230,7 +230,7 @@ func TestOwnerMicrochipUpdatesPet(t *testing.T) {
 		t.Errorf("pet chip = %q / %q", pet.Chip, pet.ChipDate)
 	}
 	var proc models.Procedure
-	must(t, db.Where("uuid = ? AND tp = 115", fmt.Sprint(petA)).First(&proc).Error)
+	must(t, db.Where("uuid = ? AND tp::text = '115'", fmt.Sprint(petA)).First(&proc).Error)
 	if proc.Coment != "268000000012345" {
 		t.Errorf("stored coment = %q", proc.Coment)
 	}

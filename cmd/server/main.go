@@ -5,6 +5,7 @@ import (
 	"log/slog"
 	"net/http"
 	"os"
+	"time"
 
 	"vetapp-backend/internal/config"
 	"vetapp-backend/internal/database"
@@ -46,10 +47,15 @@ func main() {
 		os.Exit(1)
 	}
 
-	// Run database migrations
-	if err := migrations.Run(db); err != nil {
-		slog.Error("failed to run migrations", "error", err)
-		os.Exit(1)
+	migrateOnly := len(os.Args) == 2 && os.Args[1] == "migrate"
+	if migrateOnly || os.Getenv("DB_RUN_MIGRATIONS") != "false" {
+		if err := migrations.Run(db); err != nil {
+			slog.Error("failed to run migrations", "error", err)
+			os.Exit(1)
+		}
+	}
+	if migrateOnly {
+		return
 	}
 
 	// Initialize services
@@ -68,12 +74,18 @@ func main() {
 	// Daily SMS reminders — only when SMS_DAILY_AT is set (see handlers).
 	handlers.StartSMSScheduler(context.Background(), db, smsService, os.Getenv("SMS_DAILY_AT"))
 
+	services.StartSecurityStateCleanup(context.Background(), db)
 	r := router.Setup(db, authService, smsService, emailService, ipayService, bogService, storageService, cfg.PaymentProvider, cfg.BaseURL, cfg.EmailVerifyBaseURL)
 
 	// Start server
 	addr := ":" + cfg.Port
 	slog.Info("server starting", "addr", addr)
-	if err := http.ListenAndServe(addr, r); err != nil {
+	server := &http.Server{
+		Addr: addr, Handler: r,
+		ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 30 * time.Second,
+		WriteTimeout: 60 * time.Second, IdleTimeout: 60 * time.Second,
+	}
+	if err := server.ListenAndServe(); err != nil {
 		slog.Error("server failed", "error", err)
 		os.Exit(1)
 	}

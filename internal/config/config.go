@@ -1,6 +1,8 @@
 package config
 
 import (
+	"encoding/base32"
+	"encoding/json"
 	"fmt"
 	"os"
 	"strings"
@@ -21,9 +23,13 @@ type Config struct {
 	DBName    string
 	DBSSLMode string
 
+	AttachmentScannerAddr string
+
 	// JWT
 	JWTSecret        string
 	JWTRefreshSecret string
+	RequireAdminMFA  bool
+	AdminTOTPSecrets map[uint]string
 
 	// AES encryption salt (legacy password compat)
 	AESSalt string
@@ -143,12 +149,32 @@ func Load() (*Config, error) {
 		}
 	}
 
+	cfg.AttachmentScannerAddr = strings.TrimSpace(os.Getenv("CLAMAV_ADDRESS"))
+	if cfg.AttachmentScannerAddr == "" && os.Getenv("REQUIRE_ATTACHMENT_SCAN") == "true" {
+		return nil, fmt.Errorf("CLAMAV_ADDRESS is required when attachment scanning is enforced")
+	}
+	cfg.RequireAdminMFA = os.Getenv("REQUIRE_ADMIN_MFA") == "true"
+	if values := os.Getenv("ADMIN_TOTP_SECRETS"); values != "" {
+		if err := json.Unmarshal([]byte(values), &cfg.AdminTOTPSecrets); err != nil {
+			return nil, fmt.Errorf("ADMIN_TOTP_SECRETS must be a JSON object keyed by admin user ID")
+		}
+		for id, value := range cfg.AdminTOTPSecrets {
+			key, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.TrimRight(strings.ToUpper(value), "="))
+			if id == 0 || err != nil || len(key) < 20 {
+				return nil, fmt.Errorf("ADMIN_TOTP_SECRETS contains an invalid admin ID or key")
+			}
+		}
+	}
+
 	// Validate required fields
 	if os.Getenv("DATABASE_URL") == "" && (cfg.DBHost == "" || cfg.DBUser == "" || cfg.DBPass == "") {
 		return nil, fmt.Errorf("DATABASE_URL or DB_HOST/DB_USER/DB_PASS are required")
 	}
-	if cfg.JWTSecret == "" {
-		return nil, fmt.Errorf("JWT_SECRET is required")
+	if len(strings.TrimSpace(cfg.JWTSecret)) < 32 || len(strings.TrimSpace(cfg.JWTRefreshSecret)) < 32 {
+		return nil, fmt.Errorf("JWT_SECRET and JWT_REFRESH_SECRET must each contain at least 32 bytes")
+	}
+	if strings.TrimSpace(cfg.JWTSecret) == strings.TrimSpace(cfg.JWTRefreshSecret) {
+		return nil, fmt.Errorf("JWT_SECRET and JWT_REFRESH_SECRET must be different")
 	}
 	if cfg.AESSalt == "" {
 		return nil, fmt.Errorf("AES_SALT is required")

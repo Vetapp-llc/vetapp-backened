@@ -10,12 +10,12 @@ import (
 
 	"vetapp-backend/internal/middleware"
 	"vetapp-backend/internal/models"
+	"vetapp-backend/internal/services"
 
 	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
 
-var deleteAccountLimiter = middleware.NewRateLimiter(5, 15*time.Minute)
 var errDeletionIdentityShared = errors.New("personal ID shared by another owner account")
 
 // Enable only after the legacy account database and its dependent data
@@ -60,9 +60,7 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "account deletion is not configured", Code: "deletion_unavailable"})
 		return
 	}
-	if !deleteAccountLimiter.Allow(strconv.FormatUint(uint64(claims.UserID), 10)) {
-		w.Header().Set("Retry-After", "900")
-		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "please try again later"})
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "account-delete", strconv.FormatUint(uint64(claims.UserID), 10), 5, 15*time.Minute) {
 		return
 	}
 	var req DeleteAccountRequest
@@ -75,11 +73,7 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "unauthorized"})
 		return
 	}
-	valid := user.PasswordHash != "" && h.authService.VerifyBcrypt(user.PasswordHash, req.CurrentPassword)
-	if !valid && len(user.Password) > 0 {
-		valid = h.authService.VerifyLegacyAES(user.Password, req.CurrentPassword)
-	}
-	if !valid {
+	if !h.checkPassword(middleware.RequestLogger(r), &user, req.CurrentPassword) {
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "current password is incorrect", Code: codeWrongPassword})
 		return
 	}
@@ -93,7 +87,6 @@ func (h *AuthHandler) DeleteAccount(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	middleware.InvalidateAccount(user.ID)
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
 }
 
@@ -173,6 +166,12 @@ func eraseOwner(tx *gorm.DB, user models.User) error {
 		{`INSERT INTO vetapp_private.file_deletions (object_key) SELECT object_key FROM procedure_files WHERE uploaded_by = ? ON CONFLICT DO NOTHING`, []any{user.ID}},
 		{`DELETE FROM procedure_files WHERE uploaded_by = ?`, []any{user.ID}},
 		{`DELETE FROM email_verification_tokens WHERE user_id = ?`, []any{user.ID}},
+		{`DELETE FROM owner_push_devices WHERE user_id = ?`, []any{user.ID}},
+		{`DELETE FROM vetapp_private.apple_purchase_accounts WHERE user_id = ?`, []any{user.ID}},
+		{`DELETE FROM owner_hidden_pets WHERE owner_personal_id = ? AND ? <> ''`, []any{identity, identity}},
+		{`DELETE FROM pet_transfer_requests WHERE sender_user_id = ? OR recipient_user_id = ?`, []any{user.ID, user.ID}},
+		{`UPDATE pet_transfers SET from_personal_id = '' WHERE from_personal_id = ? AND ? <> ''`, []any{identity, identity}},
+		{`UPDATE pet_transfers SET to_personal_id = '' WHERE to_personal_id = ? AND ? <> ''`, []any{identity, identity}},
 		{`DELETE FROM idempotency_keys WHERE user_id = ?`, []any{user.ID}},
 	} {
 		if err := tx.Exec(s.sql, s.args...).Error; err != nil {
@@ -189,6 +188,9 @@ func eraseOwner(tx *gorm.DB, user models.User) error {
 				return err
 			}
 		}
+	}
+	if err := services.RevokeUserSessions(tx, user.ID); err != nil {
+		return err
 	}
 	return tx.Delete(&models.User{}, user.ID).Error
 }

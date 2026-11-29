@@ -28,7 +28,12 @@ func Connect(cfg *config.Config) (*gorm.DB, error) {
 		DSN:                  cfg.DSN(),
 		PreferSimpleProtocol: true, // disables prepared statement cache (required for PgBouncer/Supabase)
 	}), &gorm.Config{
-		Logger: logger.Default.LogMode(logLevel),
+		Logger: logger.New(log.New(os.Stderr, "", log.LstdFlags), logger.Config{
+			SlowThreshold:             200 * time.Millisecond,
+			LogLevel:                  logLevel,
+			ParameterizedQueries:      true,
+			IgnoreRecordNotFoundError: true,
+		}),
 	})
 	if err != nil {
 		return nil, fmt.Errorf("failed to connect to database: %w", err)

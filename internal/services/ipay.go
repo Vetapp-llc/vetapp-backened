@@ -62,12 +62,11 @@ func (s *IPayService) GetToken() (string, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return "", fmt.Errorf("ipay token error %d: %s", resp.StatusCode, string(body))
+		return "", fmt.Errorf("ipay token status %d", resp.StatusCode)
 	}
 
 	var result tokenResponse
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return "", fmt.Errorf("failed to decode token response: %w", err)
 	}
 
@@ -125,8 +124,7 @@ func (s *IPayService) CreateOrder(token string, amount string, petID uint, retur
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		respBody, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("ipay order error %d: %s", resp.StatusCode, string(respBody))
+		return nil, fmt.Errorf("ipay order status %d", resp.StatusCode)
 	}
 
 	var result struct {
@@ -136,7 +134,7 @@ func (s *IPayService) CreateOrder(token string, amount string, petID uint, retur
 			Rel  string `json:"rel"`
 		} `json:"links"`
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&result); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&result); err != nil {
 		return nil, fmt.Errorf("failed to decode order response: %w", err)
 	}
 
@@ -190,21 +188,20 @@ func (s *IPayService) GetOrderStatus(orderID string) (*OrderStatus, error) {
 	defer resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		body, _ := io.ReadAll(resp.Body)
-		return nil, fmt.Errorf("ipay status error %d: %s", resp.StatusCode, string(body))
+		return nil, fmt.Errorf("ipay status status %d", resp.StatusCode)
 	}
 
 	var raw struct {
 		OrderID       string `json:"order_id"`
-		OrderStatus   string `json:"order_status"`   // newer field name
-		Status        string `json:"status"`         // older alias
+		OrderStatus   string `json:"order_status"` // newer field name
+		Status        string `json:"status"`       // older alias
 		PaymentMethod struct {
 			Type    string `json:"type"`
 			TransID string `json:"transaction_id"`
 		} `json:"payment_method"`
 		TransactionID string `json:"transaction_id"` // top-level fallback
 	}
-	if err := json.NewDecoder(resp.Body).Decode(&raw); err != nil {
+	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&raw); err != nil {
 		return nil, fmt.Errorf("decode status: %w", err)
 	}
 

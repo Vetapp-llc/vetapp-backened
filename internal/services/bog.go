@@ -93,7 +93,7 @@ func (s *BOGService) GetToken() (string, error) {
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("bog: token request status %d: %s", resp.StatusCode, truncateForLog(body))
+		return "", fmt.Errorf("bog: token request status %d", resp.StatusCode)
 	}
 
 	var tr bogTokenResponse
@@ -185,7 +185,7 @@ func (s *BOGService) CreateOrder(token, amount, externalOrderID, callbackURL, su
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK && resp.StatusCode != http.StatusCreated {
-		return nil, fmt.Errorf("bog: order status %d: %s", resp.StatusCode, truncateForLog(body))
+		return nil, fmt.Errorf("bog: order status %d", resp.StatusCode)
 	}
 
 	var or bogCreateOrderResponse
@@ -193,7 +193,7 @@ func (s *BOGService) CreateOrder(token, amount, externalOrderID, callbackURL, su
 		return nil, fmt.Errorf("bog: decode order response: %w", err)
 	}
 	if or.ID == "" || or.Links.Redirect.Href == "" {
-		return nil, fmt.Errorf("bog: order response missing id/redirect: %s", truncateForLog(body))
+		return nil, fmt.Errorf("bog: order response missing id or redirect")
 	}
 
 	return &BOGOrderResponse{OrderID: or.ID, RedirectURL: or.Links.Redirect.Href}, nil
@@ -205,6 +205,7 @@ type BOGOrderStatus struct {
 	Status        string // "completed", "rejected", "created", ...
 	ExternalOrder string
 	Amount        string
+	Currency      string
 }
 
 type bogOrderDetailsResponse struct {
@@ -214,9 +215,8 @@ type bogOrderDetailsResponse struct {
 		Key string `json:"key"`
 	} `json:"order_status"`
 	PurchaseUnits struct {
-		Transfer struct {
-			Amount string `json:"amount"`
-		} `json:"transfer_amount"`
+		Transfer json.Number `json:"transfer_amount"`
+		Currency string      `json:"currency_code"`
 	} `json:"purchase_units"`
 }
 
@@ -248,7 +248,7 @@ func (s *BOGService) GetOrderStatus(orderID string) (*BOGOrderStatus, error) {
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("bog: status %d: %s", resp.StatusCode, truncateForLog(body))
+		return nil, fmt.Errorf("bog: status %d", resp.StatusCode)
 	}
 
 	var dr bogOrderDetailsResponse
@@ -260,17 +260,9 @@ func (s *BOGService) GetOrderStatus(orderID string) (*BOGOrderStatus, error) {
 		OrderID:       dr.OrderID,
 		Status:        strings.ToLower(dr.OrderStatus.Key),
 		ExternalOrder: dr.ExternalOrderID,
-		Amount:        dr.PurchaseUnits.Transfer.Amount,
+		Amount:        dr.PurchaseUnits.Transfer.String(),
+		Currency:      dr.PurchaseUnits.Currency,
 	}, nil
-}
-
-// IsPaid reports whether a status string means "money received".
-func (s *BOGService) IsPaid(status string) bool {
-	switch strings.ToLower(status) {
-	case "completed", "success", "succeeded", "paid":
-		return true
-	}
-	return false
 }
 
 // --- Callback signature verification ---
@@ -347,15 +339,4 @@ func (s *BOGService) publicKey() (*rsa.PublicKey, error) {
 	}
 	s.bogPublicKey = rsaPub
 	return rsaPub, nil
-}
-
-// truncateForLog bounds gateway error bodies so a misbehaving upstream
-// can't flood the logs.
-func truncateForLog(b []byte) string {
-	const max = 512
-	s := strings.TrimSpace(string(b))
-	if len(s) > max {
-		return s[:max] + "…"
-	}
-	return s
 }

@@ -17,6 +17,7 @@ import (
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"strings"
 	"sync"
@@ -24,7 +25,6 @@ import (
 
 	"vetapp-backend/internal/config"
 	"vetapp-backend/internal/database/migrations"
-	"vetapp-backend/internal/middleware"
 	"vetapp-backend/internal/models"
 	"vetapp-backend/internal/router"
 	"vetapp-backend/internal/services"
@@ -63,8 +63,10 @@ func TestMain(m *testing.M) {
 		fmt.Println("itest: TEST_DATABASE_URL not set, skipping integration tests")
 		os.Exit(0)
 	}
-	if strings.Contains(dsn, "supabase") {
-		fmt.Println("itest: refusing to run against a Supabase database")
+	dsnURL, err := url.Parse(dsn)
+	if err != nil || (dsnURL.Hostname() != "127.0.0.1" && dsnURL.Hostname() != "localhost") ||
+		!strings.HasSuffix(dsnURL.Path, "_test") {
+		fmt.Println("itest: a local database ending in _test is required")
 		os.Exit(1)
 	}
 
@@ -72,7 +74,6 @@ func TestMain(m *testing.M) {
 		slog.SetDefault(slog.New(slog.NewTextHandler(io.Discard, nil)))
 	}
 
-	var err error
 	db, err = gorm.Open(postgres.New(postgres.Config{DSN: dsn, PreferSimpleProtocol: true}),
 		&gorm.Config{Logger: logger.Default.LogMode(logger.Silent)})
 	if err != nil {
@@ -137,8 +138,7 @@ func reset(t *testing.T) {
 	smsSent = nil
 	smsMu.Unlock()
 	db.Exec(`DELETE FROM sms_runs`)
-	middlewareReset()
-	must(t, db.Exec(`TRUNCATE vetapp_private.account_deletion_requests RESTART IDENTITY`).Error)
+	must(t, db.Exec(`TRUNCATE vetapp_private.account_deletion_requests, vetapp_private.auth_sessions, vetapp_private.request_limits, vetapp_private.apple_purchase_accounts RESTART IDENTITY`).Error)
 	must(t, db.Exec(`TRUNCATE app_changes, idempotency_keys, memberlogin_members, pets, vaccination, paymethod, shop, prices,
 		eals, alergy, operationdate, homepro, pro, procedure_files, payments_ipay, analysefile, otp_codes, pet_share_tokens, shop_products, shop_sale_items,
 		owner_hidden_pets, pet_transfers, home_procedure_schedules, pet_trials, pet_transfer_requests, owner_push_devices RESTART IDENTITY CASCADE`).Error)
@@ -179,7 +179,7 @@ func token(t *testing.T, id uint) string {
 	t.Helper()
 	var u models.User
 	must(t, db.First(&u, id).Error)
-	pair, err := auth.GenerateTokenPair(&u)
+	pair, err := auth.StartSession(db, &u, false)
 	must(t, err)
 	return pair.AccessToken
 }
@@ -239,12 +239,4 @@ func insertProc(t *testing.T, p models.Procedure) models.Procedure {
 	t.Helper()
 	must(t, db.Create(&p).Error)
 	return p
-}
-
-// middlewareReset clears the account cache so fixtures reloaded under the
-// same ids are not judged by a previous test's state.
-func middlewareReset() {
-	for _, id := range []uint{vetA, vetA2, vetB, admin, owner, 9010, 9101, 9102} {
-		middleware.InvalidateAccount(id)
-	}
 }

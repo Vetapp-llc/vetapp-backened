@@ -4,11 +4,13 @@ import (
 	cryptorand "crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"html"
 	"io"
 	"net/http"
 	"os"
+	"strconv"
 	"strings"
 	"time"
 
@@ -190,9 +192,10 @@ func (h *SubscriptionHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		"price", pkg.Price, "provider", h.provider)
 
 	var (
-		orderID     string
-		redirectURL string
-		err         error
+		gatewayReference string
+		orderID          string
+		redirectURL      string
+		err              error
 	)
 
 	switch h.provider {
@@ -201,7 +204,7 @@ func (h *SubscriptionHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		token, err = h.bogService.GetToken()
 		if err != nil {
 			log.Error("checkout_token_failed", "provider", providerBOG, "error", err)
-			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "payment gateway error: " + err.Error()})
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "payment gateway unavailable"})
 			return
 		}
 
@@ -216,6 +219,7 @@ func (h *SubscriptionHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 
+		gatewayReference = externalID
 		var order *services.BOGOrderResponse
 		order, err = h.bogService.CreateOrder(
 			token, pkg.Price, externalID, callbackURL,
@@ -232,7 +236,7 @@ func (h *SubscriptionHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 		token, err = h.ipayService.GetToken()
 		if err != nil {
 			log.Error("checkout_token_failed", "provider", providerIPay, "error", err)
-			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "payment gateway error: " + err.Error()})
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "payment gateway unavailable"})
 			return
 		}
 		var order *services.OrderResponse
@@ -244,7 +248,7 @@ func (h *SubscriptionHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 
 	if err != nil {
 		log.Error("checkout_order_failed", "provider", h.provider, "error", err)
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create payment order: " + err.Error()})
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create payment order"})
 		return
 	}
 
@@ -252,13 +256,16 @@ func (h *SubscriptionHandler) Checkout(w http.ResponseWriter, r *http.Request) {
 	// the eventual callback can't find the order and the user paid for
 	// nothing.
 	sub := models.Subscription{
-		UUID:     formatUint(req.PetID),
-		Amount:   pkg.Price,
-		Status:   "pending",
-		OrderID:  orderID,
-		Package:  pkg.Name,
-		Date:     time.Now().Format("2006-01-02"),
-		Provider: h.provider,
+		UUID:             formatUint(req.PetID),
+		Amount:           pkg.Price,
+		Status:           "pending",
+		OrderID:          orderID,
+		Package:          pkg.Name,
+		Date:             time.Now().Format("2006-01-02"),
+		Provider:         h.provider,
+		Currency:         "GEL",
+		EntitlementDays:  pkg.Duration,
+		GatewayReference: gatewayReference,
 	}
 	if err := h.db.Create(&sub).Error; err != nil {
 		log.Error("checkout_persist_failed", "order_id", orderID, "error", err)
@@ -391,7 +398,12 @@ func (h *SubscriptionHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusOK, MessageResponse{Message: "payment pending"})
 			return
 		}
-		success = h.bogService.IsPaid(st.Status)
+		success = st.Status == "completed"
+		if success && !matchesBOGOrder(sub, st) {
+			log.Warn("bog_callback_order_mismatch")
+			writeJSON(w, http.StatusConflict, ErrorResponse{Error: "payment requires reconciliation"})
+			return
+		}
 
 	default:
 		st, err := h.ipayService.GetOrderStatus(orderID)
@@ -417,23 +429,21 @@ func (h *SubscriptionHandler) Callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Look up the package so we know how far to extend the pet's expiry.
-	//
-	// Resolved by PRICE, not by name: payments_ipay has no `package`
-	// column (see models.Subscription), so sub.Package is empty on any
-	// row read back from the database and a name lookup would always
-	// miss — leaving pkg.Duration at 0 and silently activating nothing.
-	// Price is stored, and package prices are distinct.
-	//
-	// Failure here means the package was re-priced or deleted since
-	// checkout; we still record the payment as successful but skip
-	// activation rather than granting an arbitrary duration.
-	var pkg models.Package
-	if err := h.db.Where("price = ?", sub.Amount).First(&pkg).Error; err != nil {
-		log.Warn("callback_package_not_found", "price", sub.Amount, "order_id", orderID, "error", err)
+	duration := sub.EntitlementDays
+	if duration == 0 {
+		// Compatibility for pending orders created before the snapshot was introduced.
+		var pkg models.Package
+		if err := h.db.Where("price = ?", sub.Amount).First(&pkg).Error; err == nil {
+			duration = pkg.Duration
+		}
+	}
+	if duration <= 0 {
+		log.Warn("callback_entitlement_missing")
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "payment requires reconciliation"})
+		return
 	}
 
-	expiry := time.Now().AddDate(0, 0, pkg.Duration).Format("2006-01-02")
+	expiry := time.Now().AddDate(0, 0, duration).Format("2006-01-02")
 
 	err = h.db.Transaction(func(tx *gorm.DB) error {
 		// Conditional flip — bails out if another goroutine got here first.
@@ -448,13 +458,13 @@ func (h *SubscriptionHandler) Callback(w http.ResponseWriter, r *http.Request) {
 			return nil
 		}
 
-		if pkg.Duration > 0 {
-			if err := tx.Model(&models.Pet{}).Where("id = ?", sub.UUID).
-				Updates(map[string]interface{}{"status": 1, "birth2": expiry}).Error; err != nil {
-				return err
-			}
-		}
-		return nil
+		return tx.Model(&models.Pet{}).Where("id = ?", sub.UUID).
+			Updates(map[string]interface{}{
+				"status": 1,
+				"birth2": gorm.Expr(`CASE
+					WHEN birth2 ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' AND birth2 > ? THEN birth2
+					ELSE ? END`, expiry, expiry),
+			}).Error
 	})
 	if err != nil {
 		log.Error("ipay_callback_activation_failed", "order_id", orderID, "error", err)
@@ -469,6 +479,68 @@ func (h *SubscriptionHandler) Callback(w http.ResponseWriter, r *http.Request) {
 // --- Apple IAP ---
 
 // AppleVerifyRequest is the request body for verifying an Apple IAP receipt.
+func matchesBOGOrder(order models.Subscription, payment *services.BOGOrderStatus) bool {
+	currency := strings.TrimSpace(order.Currency)
+	if currency == "" {
+		currency = "GEL" // older checkout requests were also issued in GEL
+	}
+	expected, err := moneyMinorUnits(order.Amount)
+	if err != nil {
+		return false
+	}
+	received, err := moneyMinorUnits(payment.Amount)
+	return err == nil && expected > 0 && expected == received && payment.Currency == currency &&
+		payment.OrderID == order.OrderID &&
+		(order.GatewayReference == "" || payment.ExternalOrder == order.GatewayReference)
+}
+
+func moneyMinorUnits(amount string) (int64, error) {
+	amount = strings.TrimSpace(amount)
+	whole, fraction, _ := strings.Cut(amount, ".")
+	fraction = strings.TrimRight(fraction, "0")
+	amount = whole
+	if fraction != "" {
+		amount += "." + fraction
+	}
+	if !isMoney(amount) {
+		return 0, fmt.Errorf("invalid amount")
+	}
+	return strconv.ParseInt(whole+fraction+strings.Repeat("0", 2-len(fraction)), 10, 64)
+}
+
+func (h *SubscriptionHandler) ApplePurchaseAccount(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		PetID uint `json:"pet_id" validate:"required"`
+	}
+	if err := decodeAndValidate(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+	claims := middleware.GetClaims(r)
+	var token string
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := lockOwnedPet(tx, req.PetID, claims.PersonalID()); err != nil {
+			return err
+		}
+		if err := tx.Exec(`INSERT INTO vetapp_private.apple_purchase_accounts (user_id, pet_id)
+			VALUES (?, ?) ON CONFLICT (user_id, pet_id) DO NOTHING`, claims.UserID, req.PetID).Error; err != nil {
+			return err
+		}
+		return tx.Raw(`SELECT token::text FROM vetapp_private.apple_purchase_accounts WHERE user_id = ? AND pet_id = ?`,
+			claims.UserID, req.PetID).Scan(&token).Error
+	})
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
+		return
+	}
+	if err != nil || token == "" {
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "purchase account unavailable"})
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	writeJSON(w, http.StatusOK, map[string]string{"app_account_token": token})
+}
+
 type AppleVerifyRequest struct {
 	PetID uint `json:"pet_id" validate:"required"`
 	// PackageID is optional: the package is found from the receipt's
@@ -541,7 +613,13 @@ func (h *SubscriptionHandler) AppleVerify(w http.ResponseWriter, r *http.Request
 	txInfo, err := services.VerifyAppleJWS(req.SignedTransaction)
 	if err != nil {
 		log.Warn("apple_verify_jws_failed", "error", err)
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid receipt: " + err.Error()})
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid receipt"})
+		return
+	}
+
+	if txInfo.RevocationDate > 0 || txInfo.TransactionID == "" || txInfo.PurchaseDate <= 0 ||
+		txInfo.PurchaseDate > time.Now().Add(time.Minute).UnixMilli() {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "receipt is not eligible"})
 		return
 	}
 
@@ -601,8 +679,27 @@ func (h *SubscriptionHandler) AppleVerify(w http.ResponseWriter, r *http.Request
 		return
 	}
 
+	// Receipts from the new app must match the account and pet. Keep
+	// tokenless receipts compatible until the minimum mobile release rises.
+	if txInfo.AppAccountToken != "" {
+		var expected string
+		err := h.db.Raw(`SELECT token::text FROM vetapp_private.apple_purchase_accounts WHERE user_id = ? AND pet_id = ?`,
+			claims.UserID, req.PetID).Scan(&expected).Error
+		if err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "purchase account unavailable"})
+			return
+		}
+		if !strings.EqualFold(txInfo.AppAccountToken, expected) {
+			writeJSON(w, http.StatusConflict, ErrorResponse{Error: "receipt belongs to another purchase account"})
+			return
+		}
+	} else if os.Getenv("APPLE_REQUIRE_ACCOUNT_TOKEN") == "true" {
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "receipt has no purchase account"})
+		return
+	}
+
 	// Pick the strongest expiry signal: receipt > package duration.
-	expiry := time.Now().AddDate(0, 0, pkg.Duration).Format("2006-01-02")
+	expiry := time.UnixMilli(txInfo.PurchaseDate).UTC().AddDate(0, 0, pkg.Duration).Format("2006-01-02")
 	if txInfo.ExpiresDate > 0 {
 		expiry = time.UnixMilli(txInfo.ExpiresDate).UTC().Format("2006-01-02")
 	}
@@ -620,6 +717,9 @@ func (h *SubscriptionHandler) AppleVerify(w http.ResponseWriter, r *http.Request
 	}
 
 	err = h.db.Transaction(func(tx *gorm.DB) error {
+		if err := lockOwnedPet(tx, req.PetID, claims.PersonalID()); err != nil {
+			return err
+		}
 		if err := tx.Create(&sub).Error; err != nil {
 			return err
 		}

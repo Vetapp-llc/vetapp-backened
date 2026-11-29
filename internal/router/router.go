@@ -66,7 +66,12 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	r := chi.NewRouter()
 
 	// --- Global middleware ---
-	r.Use(chimw.RealIP)
+	peer, err := middleware.TrustedPeer(os.Getenv("TRUSTED_PROXY_CIDRS"))
+	if err != nil {
+		panic(err)
+	}
+	r.Use(peer)
+	r.Use(middleware.LimitBodies)
 	r.Use(chimw.RequestID)
 	r.Use(chimw.Recoverer)
 	r.Use(middleware.Logger)
@@ -98,10 +103,10 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	priceHandler := handlers.NewPriceHandler(db)
 	shopHandler := handlers.NewShopHandler(db)
 	staffHandler := handlers.NewStaffHandler(db, authService)
-	ownerPortalHandler := handlers.NewOwnerPortalHandler(db)
+	ownerPortalHandler := handlers.NewOwnerPortalHandler(db, authService.RateKeySecret())
 	subHandler := handlers.NewSubscriptionHandler(db, ipayService, bogService, paymentProvider, baseURL)
 	notifHandler := handlers.NewNotificationHandler(db, smsService)
-	publicHandler := handlers.NewPublicHandler(db)
+	publicHandler := handlers.NewPublicHandler(db, authService.RateKeySecret())
 	procFileHandler := handlers.NewProcedureFileHandler(db, storageService)
 	adminHandler := handlers.NewAdminHandler(db)
 	clinicFileHandler := handlers.NewClinicProcedureFileHandler(db, storageService)
@@ -136,8 +141,9 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		// below, so registering them there made them permanently 404
 		// regardless of the token supplied.
 		r.Group(func(r chi.Router) {
-			r.Use(middleware.Auth(authService))
-			r.Use(middleware.ActiveAccount(db))
+			r.Use(middleware.Auth(db, authService))
+			r.Post("/logout", authHandler.Logout)
+			r.Post("/verify-password", authHandler.VerifyPassword)
 			r.Get("/me", authHandler.Me)
 			r.Put("/me", authHandler.UpdateMe)
 			r.Delete("/me", authHandler.DeleteAccount)
@@ -157,14 +163,14 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 
 	// Public pet profile (no auth — used by QR code scanning)
 	r.Get("/api/subscriptions/return", subHandler.Return)
+	r.Post("/api/public/pets/pin-lookup", publicHandler.LookupByCode)
 	r.Get("/api/public/pets/code/{code}", publicHandler.LookupByCode)
 	r.Get("/api/public/pets/{id}", publicHandler.GetPet)
 	r.Get("/api/public/pets/{id}/procedures", publicHandler.GetPetProcedures)
 
 	// --- Protected routes (JWT required) ---
 	r.Route("/api", func(r chi.Router) {
-		r.Use(middleware.Auth(authService))
-		r.Use(middleware.ActiveAccount(db))
+		r.Use(middleware.Auth(db, authService))
 
 		// Auth - authenticated routes are registered on the /api/auth
 		// subrouter above (see the comment there); mounting them here
@@ -235,6 +241,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		r.Route("/subscriptions", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleOwner))
 			r.Post("/checkout", subHandler.Checkout)
+			r.Post("/apple-account", subHandler.ApplePurchaseAccount)
 			r.Post("/apple-verify", subHandler.AppleVerify)
 		})
 

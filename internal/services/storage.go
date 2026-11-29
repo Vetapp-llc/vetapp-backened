@@ -144,8 +144,7 @@ func (s *StorageService) Upload(objectKey, contentType string, body io.Reader) e
 	defer resp.Body.Close()
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		return fmt.Errorf("storage: upload status %d: %s", resp.StatusCode, truncateForLog(b))
+		return fmt.Errorf("storage: upload status %d", resp.StatusCode)
 	}
 	return nil
 }
@@ -178,7 +177,7 @@ func (s *StorageService) SignedURL(objectKey string, ttl time.Duration) (string,
 
 	b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return "", fmt.Errorf("storage: sign status %d: %s", resp.StatusCode, truncateForLog(b))
+		return "", fmt.Errorf("storage: sign status %d", resp.StatusCode)
 	}
 
 	var out struct {
@@ -187,8 +186,10 @@ func (s *StorageService) SignedURL(objectKey string, ttl time.Duration) (string,
 	if err := json.Unmarshal(b, &out); err != nil {
 		return "", fmt.Errorf("storage: decode sign response: %w", err)
 	}
-	if out.SignedURL == "" {
-		return "", fmt.Errorf("storage: empty signedURL in response")
+	signed, err := url.Parse(out.SignedURL)
+	if err != nil || signed.Host != "" || signed.Scheme != "" || signed.User != nil ||
+		!strings.HasPrefix(signed.EscapedPath(), "/object/sign/") || signed.Query().Get("token") == "" {
+		return "", fmt.Errorf("storage: invalid signed path in response")
 	}
 	// Supabase returns a path relative to /storage/v1.
 	return strings.TrimRight(s.cfg.SupabaseURL, "/") + "/storage/v1" + out.SignedURL, nil
@@ -221,8 +222,7 @@ func (s *StorageService) Delete(objectKey string) error {
 		return nil
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		b, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-		return fmt.Errorf("storage: delete status %d: %s", resp.StatusCode, truncateForLog(b))
+		return fmt.Errorf("storage: delete status %d", resp.StatusCode)
 	}
 	return nil
 }

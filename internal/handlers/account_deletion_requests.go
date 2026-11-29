@@ -58,9 +58,8 @@ func (h *AuthHandler) RequestAccountDeletion(w http.ResponseWriter, r *http.Requ
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "owner account required"})
 		return
 	}
-	if !deleteAccountLimiter.Allow("request:" + strconv.FormatUint(uint64(claims.UserID), 10)) {
-		w.Header().Set("Retry-After", "900")
-		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "please try again later"})
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "account-delete-request",
+		strconv.FormatUint(uint64(claims.UserID), 10), 5, 15*time.Minute) {
 		return
 	}
 	var req DeleteAccountRequest

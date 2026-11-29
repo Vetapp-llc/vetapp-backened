@@ -1,0 +1,121 @@
+package services
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"errors"
+	"log/slog"
+	"time"
+
+	"vetapp-backend/internal/models"
+
+	"gorm.io/gorm"
+)
+
+const sessionTable = "vetapp_private.auth_sessions"
+
+var ErrInvalidSession = errors.New("invalid or expired session")
+
+func (s *AuthService) StartSession(db *gorm.DB, user *models.User, mfa bool) (*TokenPair, error) {
+	id := rand.Text()
+	expires := time.Now().Add(30 * 24 * time.Hour).UTC().Truncate(time.Second)
+	var tokens *TokenPair
+	// Serialize issuance with password updates and account erasure.
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var current models.User
+		if err := tx.Raw("SELECT * FROM memberlogin_members WHERE id = ? AND status = 'T' FOR UPDATE", user.ID).Take(&current).Error; err != nil {
+			return err
+		}
+		if user.PasswordHash != current.PasswordHash || string(user.Password) != string(current.Password) {
+			return ErrInvalidSession
+		}
+		if current.IsAdmin() && s.AdminMFARequired(current.ID) && !mfa {
+			return ErrInvalidSession
+		}
+		var err error
+		tokens, err = s.generateTokenPair(&current, id, expires, mfa)
+		if err != nil {
+			return err
+		}
+		hash := sha256.Sum256([]byte(tokens.RefreshToken))
+		return tx.Exec("INSERT INTO "+sessionTable+" (id, user_id, refresh_hash, expires_at) VALUES (?, ?, ?, ?)",
+			id, user.ID, hash[:], expires).Error
+	})
+	if err != nil {
+		return nil, err
+	}
+	return tokens, nil
+}
+
+func (s *AuthService) RotateSession(db *gorm.DB, refresh string) (*TokenPair, error) {
+	claims, err := s.parseToken(refresh, s.cfg.JWTRefreshSecret, "vetapp-refresh")
+	if err != nil {
+		return nil, ErrInvalidSession
+	}
+	var current models.User
+	if err := db.Where("id = ? AND status = 'T'", claims.UserID).Take(&current).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, ErrInvalidSession
+		}
+		return nil, err
+	}
+	if current.GroupID != claims.GroupID || current.Zip != claims.Zip ||
+		(current.IsAdmin() && s.AdminMFARequired(current.ID) && !claims.MFA) {
+		return nil, ErrInvalidSession
+	}
+	tokens, err := s.generateTokenPair(&current, claims.SessionID, claims.ExpiresAt.Time, claims.MFA)
+	if err != nil {
+		return nil, err
+	}
+	oldHash := sha256.Sum256([]byte(refresh))
+	newHash := sha256.Sum256([]byte(tokens.RefreshToken))
+	res := db.Exec("UPDATE "+sessionTable+" SET refresh_hash = ? WHERE id = ? AND user_id = ? AND refresh_hash = ? AND expires_at > NOW()",
+		newHash[:], claims.SessionID, claims.UserID, oldHash[:])
+	if res.Error != nil {
+		return nil, res.Error
+	}
+	if res.RowsAffected == 0 {
+		return nil, ErrInvalidSession
+	}
+	return tokens, nil
+}
+
+func SessionActive(db *gorm.DB, claims *Claims) (bool, error) {
+	var active bool
+	err := db.Raw(`SELECT EXISTS (
+		SELECT 1 FROM vetapp_private.auth_sessions AS session
+		JOIN memberlogin_members AS account ON account.id = session.user_id
+		WHERE session.id = ? AND session.user_id = ? AND session.expires_at > now()
+			AND account.status = 'T' AND account.group_id = ? AND COALESCE(account.zip, '') = ?
+			AND COALESCE(account.last_name, '') = ?
+	)`, claims.SessionID, claims.UserID, claims.GroupID, claims.Zip, claims.PersonalID()).Scan(&active).Error
+	return active, err
+}
+
+func RevokeSession(db *gorm.DB, claims *Claims) error {
+	return db.Exec("DELETE FROM "+sessionTable+" WHERE id = ? AND user_id = ?", claims.SessionID, claims.UserID).Error
+}
+
+func RevokeUserSessions(db *gorm.DB, userID uint) error {
+	return db.Exec("DELETE FROM "+sessionTable+" WHERE user_id = ?", userID).Error
+}
+
+func StartSecurityStateCleanup(ctx context.Context, db *gorm.DB) {
+	go func() {
+		ticker := time.NewTicker(time.Hour)
+		defer ticker.Stop()
+		for {
+			for _, table := range []string{sessionTable, "vetapp_private.request_limits"} {
+				if err := db.WithContext(ctx).Exec("DELETE FROM " + table + " WHERE expires_at <= now()").Error; err != nil {
+					slog.Warn("security state cleanup failed", "table", table)
+				}
+			}
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+			}
+		}
+	}()
+}

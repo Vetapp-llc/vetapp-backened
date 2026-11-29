@@ -25,16 +25,18 @@ package models
 // written to or read from the database. Which package a purchase
 // relates to stays recoverable from price + product_id.
 type Subscription struct {
-	ID        uint   `gorm:"primaryKey" json:"id"`
-	UUID      string `gorm:"column:pet_id" json:"uuid"`                     // Pet ID
-	Amount    string `gorm:"column:price" json:"amount"`                    // Payment amount
-	Status    string `json:"status"`                                        // "pending", "success", "failed"
-	OrderID   string `gorm:"column:order_id" json:"order_id"`               // Gateway order ID / Apple transaction ID
-	TransID   string `gorm:"column:trans_id" json:"trans_id"`               // Gateway transaction ID
-	Provider  string `json:"provider"`                                      // "bog" | "ipay" | "apple"
-	Receipt   string `json:"receipt,omitempty"`                             // Apple IAP receipt data
-	ProductID string `gorm:"column:product_id" json:"product_id,omitempty"` // Apple IAP product ID
-	Currency  string `json:"currency,omitempty"`                            // "GEL"
+	ID               uint   `gorm:"primaryKey" json:"id"`
+	UUID             string `gorm:"column:pet_id" json:"uuid"`                     // Pet ID
+	Amount           string `gorm:"column:price" json:"amount"`                    // Payment amount
+	Status           string `json:"status"`                                        // "pending", "success", "failed"
+	OrderID          string `gorm:"column:order_id" json:"order_id"`               // Gateway order ID / Apple transaction ID
+	TransID          string `gorm:"column:trans_id" json:"trans_id"`               // Gateway transaction ID
+	Provider         string `json:"provider"`                                      // "bog" | "ipay" | "apple"
+	Receipt          string `json:"receipt,omitempty"`                             // Apple IAP receipt data
+	ProductID        string `gorm:"column:product_id" json:"product_id,omitempty"` // Apple IAP product ID
+	EntitlementDays  int    `json:"-"`
+	GatewayReference string `json:"-"`
+	Currency         string `json:"currency,omitempty"` // "GEL"
 
 	// Not persisted — payments_ipay has no such columns.
 	Package string `gorm:"-" json:"package,omitempty"`
