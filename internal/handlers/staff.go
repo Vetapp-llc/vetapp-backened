@@ -230,16 +230,20 @@ func (h *StaffHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	err := h.db.Model(&user).Updates(map[string]interface{}{
-		"email":  removedEmailPrefix + user.Email,
-		"zip":    removedStaffZip,
-		"status": "F",
-	}).Error
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&user).Updates(map[string]interface{}{
+			"email":  removedEmailPrefix + user.Email,
+			"zip":    removedStaffZip,
+			"status": "F",
+		}).Error; err != nil {
+			return err
+		}
+		return services.RevokeUserSessions(tx, user.ID)
+	})
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to remove staff member"})
 		return
 	}
-	middleware.InvalidateAccount(user.ID)
 
 	writeJSON(w, http.StatusOK, MessageResponse{Message: "staff member removed"})
 }

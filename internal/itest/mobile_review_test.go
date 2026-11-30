@@ -198,8 +198,8 @@ func TestPublicPetPagesNeedAShareToken(t *testing.T) {
 	expect(t, call(t, 0, "GET", "/api/public/pets/"+pa+"?s="+link.Token, nil), http.StatusOK)
 	r = call(t, 0, "GET", "/api/public/pets/"+pa+"/procedures?s="+link.Token, nil)
 	expect(t, r, http.StatusOK)
-	if !strings.Contains(string(r.Body), "secret diagnosis") {
-		t.Fatalf("history missing: %s", r.Body)
+	if strings.Contains(string(r.Body), "secret diagnosis") || !strings.Contains(string(r.Body), "2026-09-01") {
+		t.Fatalf("public history should include the date without the diagnosis: %s", r.Body)
 	}
 	// The token opens only its own pet.
 	expect(t, call(t, 0, "GET", "/api/public/pets/"+pb+"?s="+link.Token, nil), http.StatusNotFound)

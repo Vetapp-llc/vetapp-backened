@@ -24,10 +24,6 @@ const (
 const notHiddenForOwner = `NOT EXISTS (SELECT 1 FROM owner_hidden_pets ohp
 	WHERE ohp.pet_id = pets.id AND ohp.owner_personal_id = ?)`
 
-// recipientLookupLimiter caps personal-ID lookups per owner, so the
-// transfer screen can't be used to walk personal IDs for names.
-var recipientLookupLimiter = middleware.NewRateLimiter(30, time.Hour)
-
 // TransferRecipientResponse names the owner a pet would be handed to.
 type TransferRecipientResponse struct {
 	PersonalID string `json:"personal_id" validate:"required"`
@@ -123,17 +119,9 @@ func (h *OwnerPortalHandler) findTransferRecipient(w http.ResponseWriter, r *htt
 }
 
 // allowRecipientLookup applies the per-owner lookup rate limit.
-func allowRecipientLookup(w http.ResponseWriter, r *http.Request) bool {
-	key := ownerPersonalID(r)
-	if claims := middleware.GetClaims(r); claims != nil {
-		key = strconv.Itoa(int(claims.UserID))
-	}
-	if recipientLookupLimiter.Allow(key) {
-		return true
-	}
-	wait := int(recipientLookupLimiter.RetryAfter(key).Seconds()) + 1
-	writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "too many lookups", Code: codeRateLimited, RetryAfter: wait})
-	return false
+func (h *OwnerPortalHandler) allowRecipientLookup(w http.ResponseWriter, r *http.Request) bool {
+	key := strconv.FormatUint(uint64(middleware.GetClaims(r).UserID), 10)
+	return allowRate(w, r, h.db, h.rateSecret, "transfer-recipient", key, 30, time.Hour)
 }
 
 // TransferRecipient looks up the registered owner a pet would be handed
@@ -156,7 +144,7 @@ func (h *OwnerPortalHandler) TransferRecipient(w http.ResponseWriter, r *http.Re
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "unauthorized"})
 		return
 	}
-	if !allowRecipientLookup(w, r) {
+	if !h.allowRecipientLookup(w, r) {
 		return
 	}
 	u, ok := h.findTransferRecipient(w, r, callerID, r.URL.Query().Get("personal_id"))
@@ -195,7 +183,7 @@ func (h *OwnerPortalHandler) TransferPet(w http.ResponseWriter, r *http.Request)
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
-	if !allowRecipientLookup(w, r) {
+	if !h.allowRecipientLookup(w, r) {
 		return
 	}
 	recipient, ok := h.findTransferRecipient(w, r, callerID, req.PersonalID)

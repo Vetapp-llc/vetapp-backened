@@ -15,6 +15,9 @@ import (
 	"net/http"
 	"testing"
 
+	"vetapp-backend/internal/config"
+	"vetapp-backend/internal/services"
+
 	"github.com/go-chi/chi/v5"
 )
 
@@ -36,7 +39,7 @@ func routes(t *testing.T, r chi.Routes) map[string]bool {
 // TestAuthenticatedAuthRoutesAreReachable pins the endpoints the mobile
 // app depends on for profile + credential management.
 func TestAuthenticatedAuthRoutesAreReachable(t *testing.T) {
-	r := Setup(nil, nil, nil, nil, nil, nil, nil, "ipay", "http://localhost:8080", "")
+	r := Setup(nil, services.NewAuthService(&config.Config{}), nil, nil, nil, nil, nil, "ipay", "http://localhost:8080", "")
 	found := routes(t, r)
 
 	for _, want := range []string{
@@ -54,7 +57,7 @@ func TestAuthenticatedAuthRoutesAreReachable(t *testing.T) {
 // TestPublicAuthRoutesAreReachable guards the other half: the fix for
 // the above must not shadow the unauthenticated entry points.
 func TestPublicAuthRoutesAreReachable(t *testing.T) {
-	r := Setup(nil, nil, nil, nil, nil, nil, nil, "ipay", "http://localhost:8080", "")
+	r := Setup(nil, services.NewAuthService(&config.Config{}), nil, nil, nil, nil, nil, "ipay", "http://localhost:8080", "")
 	found := routes(t, r)
 
 	for _, want := range []string{
@@ -75,7 +78,7 @@ func TestPublicAuthRoutesAreReachable(t *testing.T) {
 // TestOwnerPortalRoutesAreReachable covers the rest of the mobile
 // app's surface — every screen in the owner app maps to one of these.
 func TestOwnerPortalRoutesAreReachable(t *testing.T) {
-	r := Setup(nil, nil, nil, nil, nil, nil, nil, "ipay", "http://localhost:8080", "")
+	r := Setup(nil, services.NewAuthService(&config.Config{}), nil, nil, nil, nil, nil, "ipay", "http://localhost:8080", "")
 	found := routes(t, r)
 
 	for _, want := range []string{

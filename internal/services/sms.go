@@ -38,13 +38,13 @@ func (s *SMSService) Send(phone, message string) error {
 
 	resp, err := s.client.Get(s.cfg.SMSURL + "?" + params.Encode())
 	if err != nil {
-		return fmt.Errorf("sms request failed: %w", err)
+		return fmt.Errorf("SMS request did not complete")
 	}
 	defer resp.Body.Close()
 
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("sms api error %d: %s", resp.StatusCode, string(body))
+		return fmt.Errorf("SMS provider returned status %d", resp.StatusCode)
 	}
 	// SMSOffice reports a rejected message (bad number, no balance) with
 	// HTTP 200 and {"Success":false,...}; without this check those were
@@ -54,7 +54,7 @@ func (s *SMSService) Send(phone, message string) error {
 		Message string
 	}
 	if json.Unmarshal(body, &out) == nil && out.Success != nil && !*out.Success {
-		return fmt.Errorf("sms api rejected: %s", out.Message)
+		return fmt.Errorf("SMS provider rejected the message")
 	}
 
 	return nil

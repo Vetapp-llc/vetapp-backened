@@ -8,6 +8,7 @@ import (
 
 	"vetapp-backend/internal/middleware"
 	"vetapp-backend/internal/models"
+	"vetapp-backend/internal/services"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -156,11 +157,15 @@ func (h *AdminHandler) DisableMember(w http.ResponseWriter, r *http.Request) {
 	if u.Email != "" && !strings.HasPrefix(u.Email, removedEmailPrefix) {
 		updates["email"] = removedEmailPrefix + u.Email
 	}
-	if err := h.db.Model(&u).Updates(updates).Error; err != nil {
+	if err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&u).Updates(updates).Error; err != nil {
+			return err
+		}
+		return services.RevokeUserSessions(tx, u.ID)
+	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to disable account"})
 		return
 	}
-	middleware.InvalidateAccount(u.ID)
 	middleware.RequestLogger(r).Info("member_disabled", "member_id", u.ID, "group_id", u.GroupID)
 	writeJSON(w, http.StatusOK, MessageResponse{Message: "account disabled"})
 }

@@ -85,6 +85,12 @@ func TestOwnerTransferPet(t *testing.T) {
 	}
 
 	petPath := fmt.Sprintf("/api/owner/pets/%d", petA)
+	var priorLink struct{ Token string }
+	var priorPIN struct{ Code string }
+	call(t, owner, "GET", petPath+"/share-link", nil).json(t, &priorLink)
+	call(t, owner, "GET", petPath+"/code", nil).json(t, &priorPIN)
+	publicPath := fmt.Sprintf("/api/public/pets/%d", petA)
+	expect(t, callWithHeader(t, 0, "GET", publicPath, nil, "X-Pet-Share", priorLink.Token), http.StatusOK)
 	expect(t, call(t, owner, "GET", petPath, nil), http.StatusOK)
 	expect(t, call(t, owner2, "GET", petPath, nil), http.StatusNotFound)
 	r = call(t, owner2, "GET", "/api/owner/pet-transfers", nil)
@@ -105,6 +111,9 @@ func TestOwnerTransferPet(t *testing.T) {
 	expect(t, call(t, owner, "POST", decisionPath, accept), http.StatusNotFound)
 	expect(t, call(t, owner2, "POST", decisionPath, map[string]string{"action": "cancel"}), http.StatusNotFound)
 	expect(t, call(t, owner2, "POST", decisionPath, accept), http.StatusOK)
+	expect(t, callWithHeader(t, 0, "GET", publicPath, nil, "X-Pet-Share", priorLink.Token), http.StatusNotFound)
+	expect(t, call(t, 0, "POST", "/api/public/pets/pin-lookup", map[string]string{"code": priorPIN.Code}), http.StatusNotFound)
+
 	expect(t, call(t, owner2, "POST", decisionPath, accept), http.StatusOK)
 	expect(t, call(t, owner2, "POST", decisionPath, map[string]string{"action": "decline"}), http.StatusConflict)
 

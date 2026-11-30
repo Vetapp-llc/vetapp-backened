@@ -1,9 +1,11 @@
 package itest
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"vetapp-backend/internal/config"
@@ -15,16 +17,35 @@ import (
 func TestBOGCheckoutAndCallback(t *testing.T) {
 	reset(t)
 	var mode atomic.Int32
+	var reference atomic.Value
 	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/auth/realms/bog/protocol/openid-connect/token":
 			fmt.Fprint(w, `{"access_token":"local-test","expires_in":600}`)
 		case "/payments/v1/ecommerce/orders":
+			var order struct {
+				ID string `json:"external_order_id"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&order); err != nil {
+				t.Error(err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			reference.Store(order.ID)
 			w.WriteHeader(201)
 			fmt.Fprintf(w, `{"id":"order-%d","_links":{"redirect":{"href":"http://127.0.0.1/qa-bank"}}}`, mode.Load())
 		case "/payments/v1/receipt/order-0", "/payments/v1/receipt/order-1", "/payments/v1/receipt/order-2":
-			states := []string{"completed", "rejected", "processing", "completed"}
-			fmt.Fprintf(w, `{"order_status":{"key":"%s"}}`, states[mode.Load()])
+			states := []string{"completed", "rejected", "processing", "completed", "completed", "completed"}
+			state := mode.Load()
+			amount, currency := "14.99", "GEL"
+			if state == 4 {
+				amount = "1.00"
+			}
+			if state == 5 {
+				currency = "USD"
+			}
+			fmt.Fprintf(w, `{"order_id":%q,"external_order_id":%q,"order_status":{"key":%q},"purchase_units":{"transfer_amount":%q,"currency_code":%q}}`,
+				strings.TrimPrefix(r.URL.Path, "/payments/v1/receipt/"), reference.Load(), states[state], amount, currency)
 		default:
 			t.Errorf("unexpected mock gateway path %s", r.URL.Path)
 			w.WriteHeader(404)
@@ -81,6 +102,16 @@ func TestBOGCheckoutAndCallback(t *testing.T) {
 		checkout(petB)
 		callback("order-2")
 		interim := stored("order-2")
+		for _, state := range []int32{4, 5} {
+			mode.Store(state)
+			expect(t, call(t, 0, "POST", "/api/subscriptions/callback", map[string]interface{}{
+				"body": map[string]string{"order_id": "order-2"},
+			}), http.StatusConflict)
+			if stored("order-2") != "pending" {
+				t.Fatal("unmatched settlement changed the order")
+			}
+		}
+		must(t, db.Model(&models.Package{}).Where("id = ?", 1).Update("price", "19.99").Error)
 		mode.Store(3)
 		callback("order-2")
 		final := stored("order-2")

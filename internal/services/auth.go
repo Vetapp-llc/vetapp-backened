@@ -2,6 +2,8 @@ package services
 
 import (
 	"crypto/aes"
+	"crypto/rand"
+	"crypto/sha256"
 	"crypto/subtle"
 	"fmt"
 	"time"
@@ -23,6 +25,11 @@ func NewAuthService(cfg *config.Config) *AuthService {
 	return &AuthService{cfg: cfg}
 }
 
+func (s *AuthService) RateKeySecret() string {
+	key := sha256.Sum256([]byte("vetapp/request-limits/v1\x00" + s.cfg.JWTRefreshSecret))
+	return string(key[:])
+}
+
 // --- JWT ---
 
 // TokenPair holds access and refresh tokens.
@@ -40,6 +47,8 @@ type TokenPair struct {
 // the intent is obvious and the JSON shape can later be split without
 // touching every call site.
 type Claims struct {
+	SessionID   string `json:"sid"`
+	MFA         bool   `json:"mfa,omitempty"`
 	UserID      uint   `json:"user_id"`
 	GroupID     int    `json:"group_id"`
 	Zip         string `json:"zip"`
@@ -61,10 +70,16 @@ func (c *Claims) PersonalID() string {
 	return c.LastName
 }
 
-// GenerateTokenPair creates a new access + refresh token pair for the user.
-func (s *AuthService) GenerateTokenPair(user *models.User) (*TokenPair, error) {
-	// Access token — 24 hours
+// generateTokenPair creates the access and refresh tokens for a stored session.
+func (s *AuthService) generateTokenPair(user *models.User, sessionID string, expires time.Time, mfa bool) (*TokenPair, error) {
+	now := time.Now()
+	accessExpires := now.Add(8 * time.Hour)
+	if expires.Before(accessExpires) {
+		accessExpires = expires
+	}
 	accessClaims := &Claims{
+		SessionID:   sessionID,
+		MFA:         mfa,
 		UserID:      user.ID,
 		GroupID:     user.GroupID,
 		Zip:         user.Zip,
@@ -74,8 +89,10 @@ func (s *AuthService) GenerateTokenPair(user *models.User) (*TokenPair, error) {
 		CompanyName: user.CompanyName,
 		RegisteredClaims: jwt.RegisteredClaims{
 			Subject:   fmt.Sprintf("%d", user.ID),
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(24 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			Issuer:    "vetapp",
+			Audience:  jwt.ClaimStrings{"vetapp-api"},
+			ExpiresAt: jwt.NewNumericDate(accessExpires),
+			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
 	accessToken := jwt.NewWithClaims(jwt.SigningMethodHS256, accessClaims)
@@ -84,12 +101,19 @@ func (s *AuthService) GenerateTokenPair(user *models.User) (*TokenPair, error) {
 		return nil, fmt.Errorf("failed to sign access token: %w", err)
 	}
 
-	// Refresh token — 30 days
+	// Each refresh token is unique even when issued within the same second.
 	refreshClaims := &Claims{
-		UserID: user.ID,
+		SessionID: sessionID,
+		GroupID:   user.GroupID,
+		Zip:       user.Zip,
+		MFA:       mfa,
+		UserID:    user.ID,
 		RegisteredClaims: jwt.RegisteredClaims{
-			ExpiresAt: jwt.NewNumericDate(time.Now().Add(30 * 24 * time.Hour)),
-			IssuedAt:  jwt.NewNumericDate(time.Now()),
+			Issuer:    "vetapp",
+			Audience:  jwt.ClaimStrings{"vetapp-refresh"},
+			ID:        rand.Text(),
+			ExpiresAt: jwt.NewNumericDate(expires),
+			IssuedAt:  jwt.NewNumericDate(now),
 		},
 	}
 	refreshToken := jwt.NewWithClaims(jwt.SigningMethodHS256, refreshClaims)
@@ -106,26 +130,22 @@ func (s *AuthService) GenerateTokenPair(user *models.User) (*TokenPair, error) {
 
 // ValidateAccessToken parses and validates an access token, returning the claims.
 func (s *AuthService) ValidateAccessToken(tokenStr string) (*Claims, error) {
-	return s.parseToken(tokenStr, s.cfg.JWTSecret)
+	return s.parseToken(tokenStr, s.cfg.JWTSecret, "vetapp-api")
 }
 
-// ValidateRefreshToken parses and validates a refresh token, returning the claims.
-func (s *AuthService) ValidateRefreshToken(tokenStr string) (*Claims, error) {
-	return s.parseToken(tokenStr, s.cfg.JWTRefreshSecret)
-}
-
-func (s *AuthService) parseToken(tokenStr, secret string) (*Claims, error) {
-	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(t *jwt.Token) (interface{}, error) {
-		if _, ok := t.Method.(*jwt.SigningMethodHMAC); !ok {
-			return nil, fmt.Errorf("unexpected signing method: %v", t.Header["alg"])
-		}
+func (s *AuthService) parseToken(tokenStr, secret, audience string) (*Claims, error) {
+	if len(secret) < 32 {
+		return nil, fmt.Errorf("missing signing key")
+	}
+	token, err := jwt.ParseWithClaims(tokenStr, &Claims{}, func(*jwt.Token) (interface{}, error) {
 		return []byte(secret), nil
-	})
+	}, jwt.WithValidMethods([]string{jwt.SigningMethodHS256.Alg()}),
+		jwt.WithIssuer("vetapp"), jwt.WithAudience(audience), jwt.WithExpirationRequired())
 	if err != nil {
 		return nil, err
 	}
 	claims, ok := token.Claims.(*Claims)
-	if !ok || !token.Valid {
+	if !ok || !token.Valid || claims.UserID == 0 || claims.SessionID == "" {
 		return nil, fmt.Errorf("invalid token")
 	}
 	return claims, nil
@@ -134,7 +154,7 @@ func (s *AuthService) parseToken(tokenStr, secret string) (*Claims, error) {
 // --- AES Password Encryption (legacy) ---
 // Passwords in Supabase are encrypted with AES-128-ECB using MySQL-style key derivation
 // (XOR-fold the salt into 16 bytes). Padding is PKCS7.
-// Salt for Supabase: DW3Z07FI (different from PHP/MySQL which uses RZ8HU1EB).
+// The key is supplied by the legacy migration configuration.
 
 // aesKey derives a 16-byte key by XOR-folding the salt (MySQL's key derivation).
 func (s *AuthService) aesKey() []byte {

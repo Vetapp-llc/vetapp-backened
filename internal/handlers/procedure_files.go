@@ -70,7 +70,7 @@ func (h *ProcedureFileHandler) allowed(r *http.Request, petID, procID string) bo
 // a bearer credential — anyone holding it can fetch the object — so it
 // is deliberately short: long enough to open the file, not long enough
 // to be worth sharing.
-const signedURLTTL = 5 * time.Minute
+const signedURLTTL = 2 * time.Minute
 
 // ProcedureFileResponse is one attachment as returned to a client.
 type ProcedureFileResponse struct {
@@ -213,6 +213,19 @@ func (h *ProcedureFileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{
 			Error: "unsupported file type; allowed: " + services.AllowedContentTypeList(),
 		})
+		return
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not read file"})
+		return
+	}
+
+	if err := h.storage.ScanUpload(r.Context(), file); err != nil {
+		if errors.Is(err, services.ErrUnsafeUpload) {
+			writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{Error: "attachment failed safety scan"})
+		} else {
+			writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "attachment scanner unavailable"})
+		}
 		return
 	}
 	if _, err := file.Seek(0, io.SeekStart); err != nil {

@@ -2,8 +2,10 @@ package services
 
 import (
 	"crypto/ecdsa"
+	"crypto/elliptic"
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/asn1"
 	"encoding/base64"
 	"encoding/json"
 	"encoding/pem"
@@ -11,6 +13,7 @@ import (
 	"math/big"
 	"strings"
 	"sync"
+	"time"
 )
 
 // AppleRootCAPEM is Apple's Root CA - G3 certificate in PEM format.
@@ -72,13 +75,41 @@ type AppleTransactionInfo struct {
 	InAppOwnershipType string `json:"inAppOwnershipType"`
 	Environment        string `json:"environment"`
 	SignedDate         int64  `json:"signedDate"`
+	AppAccountToken    string `json:"appAccountToken"`
+	RevocationDate     int64  `json:"revocationDate"`
 }
 
 // VerifyAppleJWS verifies a StoreKit 2 JWS signed transaction.
 // It validates the x5c certificate chain against Apple's Root CA G3
 // and verifies the ES256 signature.
 func VerifyAppleJWS(signedTransaction string) (*AppleTransactionInfo, error) {
-	parts := strings.Split(signedTransaction, ".")
+	payload, err := verifyAppleSignedPayload(signedTransaction)
+	if err != nil {
+		return nil, err
+	}
+	var info AppleTransactionInfo
+	if err := json.Unmarshal(payload, &info); err != nil {
+		return nil, errors.New("failed to parse transaction info")
+	}
+	return &info, nil
+}
+
+var (
+	storeKitSignerOID       = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 11, 1}
+	storeKitIntermediateOID = asn1.ObjectIdentifier{1, 2, 840, 113635, 100, 6, 2, 1}
+)
+
+func hasAppleCertificateOID(cert *x509.Certificate, oid asn1.ObjectIdentifier) bool {
+	for _, field := range cert.Extensions {
+		if field.Id.Equal(oid) {
+			return true
+		}
+	}
+	return false
+}
+
+func verifyAppleSignedPayload(signedPayload string) ([]byte, error) {
+	parts := strings.Split(signedPayload, ".")
 	if len(parts) != 3 {
 		return nil, errors.New("invalid JWS format: expected 3 parts")
 	}
@@ -109,8 +140,8 @@ func VerifyAppleJWS(signedTransaction string) (*AppleTransactionInfo, error) {
 	if header.Alg != "ES256" {
 		return nil, errors.New("unsupported algorithm: " + header.Alg)
 	}
-	if len(header.X5C) < 2 {
-		return nil, errors.New("x5c chain too short")
+	if len(header.X5C) != 3 {
+		return nil, errors.New("unexpected x5c chain length")
 	}
 
 	// Parse x5c certificates (DER encoded, base64)
@@ -127,29 +158,38 @@ func VerifyAppleJWS(signedTransaction string) (*AppleTransactionInfo, error) {
 		certs[i] = cert
 	}
 
-	// Build the intermediate pool from the receipt's x5c chain. The
-	// root pool is lazily parsed on first call and cached.
 	rootPool, err := getAppleRootPool()
 	if err != nil {
 		return nil, err
 	}
 	intermediatePool := x509.NewCertPool()
-	for _, cert := range certs[1:] {
-		intermediatePool.AddCert(cert)
+	intermediatePool.AddCert(certs[1])
+	if !hasAppleCertificateOID(certs[0], storeKitSignerOID) ||
+		!hasAppleCertificateOID(certs[1], storeKitIntermediateOID) {
+		return nil, errors.New("unexpected Apple signing certificate purpose")
 	}
 
+	var envelope struct {
+		SignedDate int64 `json:"signedDate"`
+	}
+	if err := json.Unmarshal(payloadBytes, &envelope); err != nil || envelope.SignedDate <= 0 ||
+		envelope.SignedDate > time.Now().Add(time.Minute).UnixMilli() {
+		return nil, errors.New("invalid signed date")
+	}
+	// As in Apple's offline verifier, an old receipt is assessed at its
+	// signed time. The time is trusted only after the signature succeeds.
 	opts := x509.VerifyOptions{
-		Roots:         rootPool,
-		Intermediates: intermediatePool,
+		Roots: rootPool, Intermediates: intermediatePool,
+		CurrentTime: time.UnixMilli(envelope.SignedDate),
+		KeyUsages:   []x509.ExtKeyUsage{x509.ExtKeyUsageAny},
 	}
 	if _, err := certs[0].Verify(opts); err != nil {
-		return nil, errors.New("certificate chain verification failed: " + err.Error())
+		return nil, errors.New("Apple signing certificate chain did not verify")
 	}
 
-	// Verify ES256 signature using leaf certificate's public key
 	pubKey, ok := certs[0].PublicKey.(*ecdsa.PublicKey)
-	if !ok {
-		return nil, errors.New("leaf certificate does not have ECDSA public key")
+	if !ok || pubKey.Curve != elliptic.P256() {
+		return nil, errors.New("Apple signing key is not P-256")
 	}
 
 	signedContent := parts[0] + "." + parts[1]
@@ -166,13 +206,7 @@ func VerifyAppleJWS(signedTransaction string) (*AppleTransactionInfo, error) {
 		return nil, errors.New("signature verification failed")
 	}
 
-	// Parse payload
-	var txInfo AppleTransactionInfo
-	if err := json.Unmarshal(payloadBytes, &txInfo); err != nil {
-		return nil, errors.New("failed to parse transaction info")
-	}
-
-	return &txInfo, nil
+	return payloadBytes, nil
 }
 
 // base64URLDecode handles base64url decoding with optional padding.

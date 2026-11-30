@@ -91,14 +91,11 @@ func shareLink(db *gorm.DB, petID uint) (ShareTokenResponse, error) {
 // shareGranted reports whether the request's `s` token opens petID.
 // Only link tokens count: a PIN is exchanged for one by the rate-limited
 // PIN lookup, so PINs cannot be guessed through these endpoints.
-//
-// PUBLIC_QR_ALLOW_UNSIGNED=1 re-opens the old bare-id links for a
-// transition period (QR codes shown by app builds that predate tokens).
 func shareGranted(db *gorm.DB, r *http.Request, petID uint) bool {
-	if os.Getenv("PUBLIC_QR_ALLOW_UNSIGNED") == "1" {
-		return true
+	tok := r.Header.Get("X-Pet-Share")
+	if tok == "" && os.Getenv("DISABLE_LEGACY_SHARE_TRANSPORT") != "true" {
+		tok = r.URL.Query().Get("s")
 	}
-	tok := r.URL.Query().Get("s")
 	if tok == "" || len(tok) > 64 {
 		return false
 	}

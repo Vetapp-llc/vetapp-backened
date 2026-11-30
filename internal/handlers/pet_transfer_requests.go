@@ -173,6 +173,9 @@ func acceptPetTransfer(tx *gorm.DB, request petTransferRequest) error {
 	}).Error; err != nil {
 		return err
 	}
+	if err := tx.Exec("DELETE FROM pet_share_tokens WHERE pet_id = ?", request.PetID).Error; err != nil {
+		return err
+	}
 	if err := tx.Model(&models.HomeProcedure{}).Where("puuid = ?", strconv.Itoa(int(request.PetID))).
 		Update("date2", request.ToPersonalID).Error; err != nil {
 		return err

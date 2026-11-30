@@ -6,6 +6,7 @@ import (
 	"encoding/base64"
 	"encoding/binary"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log/slog"
 	"net/http"
@@ -18,21 +19,6 @@ import (
 	"vetapp-backend/internal/services"
 
 	"gorm.io/gorm"
-)
-
-// otpSendLimiter caps OTP-send requests per phone to deter SMS-pump
-// abuse (we pay per SMS) and basic brute force preparation.
-//   - Burst window: 60s, max 1 send per phone.
-//   - Daily window: 24h, max 5 sends per phone.
-//
-// Two limiters cover both rules; the stricter one wins.
-var (
-	otpSendBurstLimiter = middleware.NewRateLimiter(1, 60*time.Second)
-	otpSendDailyLimiter = middleware.NewRateLimiter(5, 24*time.Hour)
-	// otpVerifyLimiter caps verify attempts per OTP ID across the whole
-	// process — per-row `tries` already handles per-OTP brute force,
-	// this catches enumeration of OTPIDs.
-	otpVerifyLimiter = middleware.NewRateLimiter(20, time.Minute)
 )
 
 // numericCode returns a zero-padded n-digit numeric code generated
@@ -93,6 +79,7 @@ type LoginRequest struct {
 	// no "@" — the account's personal ID (memberlogin_members.last_name).
 	Email    string `json:"email" validate:"required"`
 	Password string `json:"password" validate:"required,min=1"`
+	MFACode  string `json:"mfa_code"`
 }
 
 type LoginResponse struct {
@@ -250,6 +237,10 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "email is required"})
 		return
 	}
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "login-peer", r.RemoteAddr, 180, time.Minute) ||
+		!allowRate(w, r, h.db, h.authService.RateKeySecret(), "login-account", strings.ToLower(identifier), 12, 10*time.Minute) {
+		return
+	}
 	q := h.db.Where("status = ?", "T")
 	if strings.Contains(identifier, "@") {
 		q = q.Where("LOWER(TRIM(email)) = LOWER(?)", identifier)
@@ -282,8 +273,20 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Generate token pair
-	tokens, err := h.authService.GenerateTokenPair(&user)
+	mfaVerified := false
+	if user.IsAdmin() && h.authService.AdminMFARequired(user.ID) {
+		step, valid := h.authService.AdminMFAStep(user.ID, req.MFACode, time.Now())
+		if !valid {
+			writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "authenticator code required", Code: "mfa_required"})
+			return
+		}
+		if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "admin-mfa-step", fmt.Sprintf("%d:%d", user.ID, step), 1, 2*time.Minute) {
+			return
+		}
+		mfaVerified = true
+	}
+
+	tokens, err := h.authService.StartSession(h.db.WithContext(r.Context()), &user, mfaVerified)
 	if err != nil {
 		log.Error("login_failed", "reason", "token_generation", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to generate tokens"})
@@ -306,16 +309,19 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 // first, then the legacy AES scheme. A successful AES check backfills a
 // bcrypt hash so the account migrates off the reversible scheme.
 func (h *AuthHandler) checkPassword(log *slog.Logger, user *models.User, password string) bool {
-	if user.PasswordHash != "" && h.authService.VerifyBcrypt(user.PasswordHash, password) {
-		return true
+	if user.PasswordHash != "" {
+		return h.authService.VerifyBcrypt(user.PasswordHash, password)
 	}
 	if len(user.Password) == 0 || !h.authService.VerifyLegacyAES(user.Password, password) {
 		return false
 	}
 	if hash, err := h.authService.HashPassword(password); err == nil {
-		if err := h.db.Model(user).Update("password_hash", hash).Error; err != nil {
-			log.Warn("login_bcrypt_backfill_failed", "user_id", user.ID, "error", err)
+		res := h.db.Model(user).Where("COALESCE(password_hash, '') = '' AND password = ?", user.Password).Update("password_hash", hash)
+		if res.Error != nil || res.RowsAffected != 1 {
+			log.Warn("login_bcrypt_backfill_failed", "user_id", user.ID)
+			return false
 		}
+		user.PasswordHash = hash
 	}
 	return true
 }
@@ -353,7 +359,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 
 	// Check if email already exists
 	if h.emailTaken(email) {
-		log.Warn("register_failed", "email", email, "reason", "email_exists")
+		log.Warn("register_failed", "reason", "email_exists")
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "email already registered", Code: codeEmailTaken})
 		return
 	}
@@ -370,7 +376,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 	otp, status, otpErr := checkOTP(h.db, otpID, otpCode, "register", phone)
 	if otpErr != nil {
-		log.Warn("register_failed", "email", email, "reason", otpErr.Code)
+		log.Warn("register_failed", "reason", otpErr.Code)
 		writeJSON(w, status, *otpErr)
 		return
 	}
@@ -380,13 +386,13 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	// working during the migration window.
 	hash, err := h.authService.HashPassword(req.Password)
 	if err != nil {
-		log.Error("register_failed", "email", req.Email, "reason", "hash_error", "error", err)
+		log.Error("register_failed", "reason", "hash_error", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to hash password"})
 		return
 	}
 	encryptedBytes, err := h.authService.EncryptPassword(req.Password)
 	if err != nil {
-		log.Error("register_failed", "email", req.Email, "reason", "encrypt_error", "error", err)
+		log.Error("register_failed", "reason", "encrypt_error", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to encrypt password"})
 		return
 	}
@@ -421,7 +427,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 		Where("TRIM(last_name) = ? AND group_id = ?", personalID, models.RoleOwner).
 		Count(&taken)
 	if taken > 0 {
-		log.Warn("register_failed", "email", email, "reason", "personal_id_in_use")
+		log.Warn("register_failed", "reason", "personal_id_in_use")
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "an account with this personal ID already exists", Code: codePersonalIDTaken})
 		return
 	}
@@ -431,7 +437,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	// could type someone else's ID and see their pets. (IDs whose pets
 	// carry no usable phone can't be checked and are let through.)
 	if !phoneOnRecordFor(tx, personalID, phone) {
-		log.Warn("register_failed", "email", email, "reason", "identity_unverified")
+		log.Warn("register_failed", "reason", "identity_unverified")
 		writeJSON(w, http.StatusConflict, ErrorResponse{
 			Error: "this phone number doesn't match the clinic's records for this personal ID",
 			Code:  codeIdentityUnverified,
@@ -456,7 +462,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := tx.Create(&user).Error; err != nil {
-		log.Error("register_failed", "email", req.Email, "reason", "db_error", "error", err)
+		log.Error("register_failed", "reason", "db_error")
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create user"})
 		return
 	}
@@ -466,14 +472,14 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Generate tokens
-	tokens, err := h.authService.GenerateTokenPair(&user)
+	tokens, err := h.authService.StartSession(h.db.WithContext(r.Context()), &user, false)
 	if err != nil {
-		log.Error("register_failed", "email", req.Email, "reason", "token_generation", "error", err)
+		log.Error("register_failed", "reason", "token_generation", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to generate tokens"})
 		return
 	}
 
-	log.Info("user_registered", "email", req.Email, "user_id", user.ID, "clinic", req.Zip)
+	log.Info("user_registered", "user_id", user.ID, "clinic", req.Zip)
 
 	writeJSON(w, http.StatusCreated, LoginResponse{
 		AccessToken:  tokens.AccessToken,
@@ -500,33 +506,30 @@ func (h *AuthHandler) Refresh(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Validate refresh token
-	claims, err := h.authService.ValidateRefreshToken(req.RefreshToken)
-	if err != nil {
-		log.Warn("refresh_failed", "reason", "invalid_token", "error", err)
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "refresh-peer", r.RemoteAddr, 240, time.Minute) {
+		return
+	}
+	tokens, err := h.authService.RotateSession(h.db.WithContext(r.Context()), req.RefreshToken)
+	if errors.Is(err, services.ErrInvalidSession) {
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "invalid or expired refresh token"})
 		return
 	}
-
-	// Look up user
-	var user models.User
-	if err := h.db.Where("id = ? AND status = ?", claims.UserID, "T").First(&user).Error; err != nil {
-		log.Warn("refresh_failed", "user_id", claims.UserID, "reason", "user_not_found")
-		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "user not found"})
-		return
-	}
-
-	// Generate new token pair
-	tokens, err := h.authService.GenerateTokenPair(&user)
 	if err != nil {
-		log.Error("refresh_failed", "user_id", user.ID, "reason", "token_generation", "error", err)
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to generate tokens"})
+		log.Error("refresh_failed", "reason", "session_store")
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "session service unavailable"})
 		return
 	}
-
-	log.Info("token_refreshed", "user_id", user.ID)
 
 	writeJSON(w, http.StatusOK, tokens)
+}
+
+// Logout removes this session without affecting the user's other devices.
+func (h *AuthHandler) Logout(w http.ResponseWriter, r *http.Request) {
+	if err := services.RevokeSession(h.db.WithContext(r.Context()), middleware.GetClaims(r)); err != nil {
+		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "session service unavailable"})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 // Me returns the current authenticated user's profile.
@@ -547,7 +550,7 @@ func (h *AuthHandler) Me(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Info("me_lookup", "user_id", claims.UserID, "email", claims.Email)
+	log.Info("me_lookup", "user_id", claims.UserID)
 
 	var user models.User
 	if err := h.db.Where("id = ?", claims.UserID).First(&user).Error; err != nil {
@@ -676,6 +679,27 @@ type ChangePasswordResponse struct {
 	OK bool `json:"ok" validate:"required"`
 }
 
+func (h *AuthHandler) VerifyPassword(w http.ResponseWriter, r *http.Request) {
+	claims := middleware.GetClaims(r)
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "password-check", fmt.Sprint(claims.UserID), 12, 10*time.Minute) {
+		return
+	}
+	var req struct {
+		Password string `json:"password" validate:"required"`
+	}
+	if err := decodeAndValidate(r, &req); err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+	var user models.User
+	if err := h.db.WithContext(r.Context()).First(&user, claims.UserID).Error; err != nil ||
+		!h.checkPassword(middleware.RequestLogger(r), &user, req.Password) {
+		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "current password is incorrect", Code: codeWrongPassword})
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 // ChangePassword lets a logged-in user rotate their password.
 //
 // Validation:
@@ -711,6 +735,10 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "password-check", fmt.Sprint(claims.UserID), 12, 10*time.Minute) {
+		return
+	}
+
 	var req ChangePasswordRequest
 	if err := decodeAndValidate(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
@@ -730,14 +758,7 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Verify current password using the same dual-read order as Login.
-	currentOK := false
-	if user.PasswordHash != "" && h.authService.VerifyBcrypt(user.PasswordHash, req.CurrentPassword) {
-		currentOK = true
-	} else if len(user.Password) > 0 && h.authService.VerifyLegacyAES(user.Password, req.CurrentPassword) {
-		currentOK = true
-	}
-	if !currentOK {
+	if !h.checkPassword(log, &user, req.CurrentPassword) {
 		log.Warn("change_password_failed", "user_id", user.ID, "reason", "invalid_current_password")
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "current password is incorrect", Code: codeWrongPassword})
 		return
@@ -756,10 +777,9 @@ func (h *AuthHandler) ChangePassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.db.Model(&user).Updates(map[string]interface{}{
-		"password":      encrypted,
-		"password_hash": newHash,
-	}).Error; err != nil {
+	if err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		return updatePasswordAndRevoke(tx, user.ID, encrypted, newHash)
+	}); err != nil {
 		log.Error("change_password_failed", "user_id", user.ID, "reason", "db_error", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not update password"})
 		return
@@ -1164,16 +1184,11 @@ func (h *AuthHandler) OTPSend(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	// Per-phone send rate-limit. Both windows must allow.
-	for _, l := range []*middleware.RateLimiter{otpSendBurstLimiter, otpSendDailyLimiter} {
-		if !l.Allow(phone) {
-			wait := int(l.RetryAfter(phone).Seconds()) + 1
-			log.Warn("otp_send_rate_limited", "phone", phone, "retry_after", wait)
-			writeJSON(w, http.StatusTooManyRequests, ErrorResponse{
-				Error: "please wait before requesting another code", Code: codeRateLimited, RetryAfter: wait,
-			})
-			return
-		}
+	secret := h.authService.RateKeySecret()
+	if !allowRate(w, r, h.db, secret, "otp-send-peer", r.RemoteAddr, 40, time.Hour) ||
+		!allowRate(w, r, h.db, secret, "otp-send-minute", phone, 1, time.Minute) ||
+		!allowRate(w, r, h.db, secret, "otp-send-day", phone, 5, 24*time.Hour) {
+		return
 	}
 
 	// 6-digit code from crypto/rand. The 4-digit code we used to
@@ -1195,7 +1210,7 @@ func (h *AuthHandler) OTPSend(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if err := h.db.Create(&otp).Error; err != nil {
-		log.Error("otp_send_failed", "phone", phone, "reason", "db_error", "error", err)
+		log.Error("otp_send_failed", "reason", "db_error")
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create OTP"})
 		return
 	}
@@ -1203,12 +1218,12 @@ func (h *AuthHandler) OTPSend(w http.ResponseWriter, r *http.Request) {
 	// Send SMS
 	msg := fmt.Sprintf("VetApp: თქვენი კოდია %s", code)
 	if err := h.smsService.Send(smsDestination(phone), msg); err != nil {
-		log.Error("otp_send_failed", "phone", phone, "reason", "sms_error", "error", err)
+		log.Error("otp_send_failed", "reason", "sms_error", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to send SMS"})
 		return
 	}
 
-	log.Info("otp_sent", "phone", phone, "type", req.Type, "otp_id", otp.ID)
+	log.Info("otp_sent", "type", req.Type, "otp_id", otp.ID)
 
 	writeJSON(w, http.StatusOK, OTPSendResponse{OTPID: otp.ID})
 }
@@ -1232,24 +1247,23 @@ func (h *AuthHandler) OTPVerify(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Whole-process verify rate limit (catches OTPID enumeration).
-	if !otpVerifyLimiter.Allow(fmt.Sprintf("%d", req.OTPID)) {
-		log.Warn("otp_verify_rate_limited", "otp_id", req.OTPID)
-		writeJSON(w, http.StatusTooManyRequests, ErrorResponse{Error: "too many attempts", Code: codeRateLimited, RetryAfter: 60})
+	secret := h.authService.RateKeySecret()
+	if !allowRate(w, r, h.db, secret, "otp-verify-peer", r.RemoteAddr, 60, time.Minute) ||
+		!allowRate(w, r, h.db, secret, "otp-verify-id", fmt.Sprintf("%d", req.OTPID), 20, time.Minute) {
 		return
 	}
 
 	// Checking a code does not use it up: the step that needs it
 	// (register, password-reset) consumes it. Marking it used here made
 	// the reset that follows always fail.
-	otp, status, otpErr := checkOTP(h.db, req.OTPID, req.Code, "", "")
+	_, status, otpErr := checkOTP(h.db, req.OTPID, req.Code, "", "")
 	if otpErr != nil {
 		log.Warn("otp_verify_failed", "otp_id", req.OTPID, "reason", otpErr.Code)
 		writeJSON(w, status, *otpErr)
 		return
 	}
 
-	log.Info("otp_verified", "otp_id", req.OTPID, "phone", otp.Phone)
+	log.Info("otp_verified", "otp_id", req.OTPID)
 
 	writeJSON(w, http.StatusOK, OTPVerifyResponse{Verified: true})
 }
@@ -1288,7 +1302,7 @@ func (h *AuthHandler) PasswordReset(w http.ResponseWriter, r *http.Request) {
 	var user models.User
 	if err := h.db.Where(phoneMatchSQL+" AND status = ?", phone, phone, "T").
 		Order("last_login DESC NULLS LAST, id DESC").First(&user).Error; err != nil {
-		log.Warn("password_reset_failed", "phone", otp.Phone, "reason", "user_not_found")
+		log.Warn("password_reset_failed", "reason", "user_not_found")
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "user not found", Code: codeUserNotFound})
 		return
 	}
@@ -1313,10 +1327,7 @@ func (h *AuthHandler) PasswordReset(w http.ResponseWriter, r *http.Request) {
 		if !consumeOTP(tx, otp.ID) {
 			return errOTPUsed
 		}
-		return tx.Model(&user).Updates(map[string]interface{}{
-			"password":      encrypted,
-			"password_hash": newHash,
-		}).Error
+		return updatePasswordAndRevoke(tx, user.ID, encrypted, newHash)
 	})
 	if err == errOTPUsed {
 		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "code expired or already used", Code: codeOTPExpired})
@@ -1328,7 +1339,7 @@ func (h *AuthHandler) PasswordReset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Info("password_reset", "user_id", user.ID, "phone", otp.Phone)
+	log.Info("password_reset", "user_id", user.ID)
 
 	writeJSON(w, http.StatusOK, MessageResponse{Message: "password reset successfully"})
 }
@@ -1413,4 +1424,13 @@ func writeJSON(w http.ResponseWriter, status int, data interface{}) {
 	if err := json.NewEncoder(w).Encode(data); err != nil {
 		slog.Warn("writejson_encode_failed", "status", status, "error", err)
 	}
+}
+
+func updatePasswordAndRevoke(tx *gorm.DB, userID uint, encrypted []byte, hash string) error {
+	if err := tx.Model(&models.User{}).Where("id = ?", userID).Updates(map[string]interface{}{
+		"password": encrypted, "password_hash": hash,
+	}).Error; err != nil {
+		return err
+	}
+	return services.RevokeUserSessions(tx, userID)
 }
