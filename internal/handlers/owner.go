@@ -55,9 +55,11 @@ type OwnerPetDetail struct {
 	Castrated  bool                     `json:"castrated" validate:"required"`
 	Code       string                   `json:"code" validate:"required"`
 	Categories []ProcedureCategoryCount `json:"categories"`
-	// TrialAvailable: the pet can still start its free month (see
-	// StartTrial); TrialDays is that month's length.
+	// TrialAvailable: the pet can still start its free trial (see
+	// StartTrial). TrialMonths is its length; TrialDays is the same
+	// length in days for a trial started today.
 	TrialAvailable bool `json:"trialAvailable"`
+	TrialMonths    int  `json:"trialMonths"`
 	TrialDays      int  `json:"trialDays"`
 }
 
@@ -397,7 +399,8 @@ func (h *OwnerPortalHandler) GetPet(w http.ResponseWriter, r *http.Request) {
 		Code:           pet.Code,
 		Categories:     buildPetCategories(h.db, petID),
 		TrialAvailable: trialAvailable(h.db, *pet),
-		TrialDays:      trialDays,
+		TrialMonths:    trialMonths,
+		TrialDays:      trialDays(time.Now()),
 	}
 
 	writeJSON(w, http.StatusOK, detail)

@@ -777,6 +777,8 @@ definitions:
           Email is the sign-in identifier: an email address, or — when it has
           no "@" — the account's personal ID (memberlogin_members.last_name).
         type: string
+      mfa_code:
+        type: string
       password:
         minLength: 1
         type: string
@@ -1055,10 +1057,13 @@ definitions:
         type: string
       trialAvailable:
         description: |-
-          TrialAvailable: the pet can still start its free month (see
-          StartTrial); TrialDays is that month's length.
+          TrialAvailable: the pet can still start its free trial (see
+          StartTrial). TrialMonths is its length; TrialDays is the same
+          length in days for a trial started today.
         type: boolean
       trialDays:
+        type: integer
+      trialMonths:
         type: integer
       uuid:
         type: string
@@ -1603,8 +1608,6 @@ definitions:
         type: string
       castrated:
         type: boolean
-      chip:
-        type: string
       color:
         type: string
       id:
@@ -1634,17 +1637,11 @@ definitions:
     properties:
       date:
         type: string
-      diagnosis:
-        type: string
       id:
         type: string
       name:
         type: string
       nextDate:
-        type: string
-      notes:
-        type: string
-      vetName:
         type: string
     type: object
   internal_handlers.RangeBucket:
@@ -3576,7 +3573,7 @@ paths:
             $ref: '#/definitions/internal_handlers.ErrorResponse'
       security:
       - BearerAuth: []
-      summary: Start the pet's free trial month
+      summary: Start the pet's free trial
       tags:
       - owner
   /owner/transfer-recipient:

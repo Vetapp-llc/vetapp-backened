@@ -2058,7 +2058,7 @@ const docTemplate = `{
                 "tags": [
                     "owner"
                 ],
-                "summary": "Start the pet's free trial month",
+                "summary": "Start the pet's free trial",
                 "parameters": [
                     {
                         "type": "integer",
@@ -5620,6 +5620,9 @@ const docTemplate = `{
                     "description": "Email is the sign-in identifier: an email address, or — when it has\nno \"@\" — the account's personal ID (memberlogin_members.last_name).",
                     "type": "string"
                 },
+                "mfa_code": {
+                    "type": "string"
+                },
                 "password": {
                     "type": "string",
                     "minLength": 1
@@ -6036,10 +6039,13 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "trialAvailable": {
-                    "description": "TrialAvailable: the pet can still start its free month (see\nStartTrial); TrialDays is that month's length.",
+                    "description": "TrialAvailable: the pet can still start its free trial (see\nStartTrial). TrialMonths is its length; TrialDays is the same\nlength in days for a trial started today.",
                     "type": "boolean"
                 },
                 "trialDays": {
+                    "type": "integer"
+                },
+                "trialMonths": {
                     "type": "integer"
                 },
                 "uuid": {
@@ -6785,9 +6791,6 @@ const docTemplate = `{
                 "castrated": {
                     "type": "boolean"
                 },
-                "chip": {
-                    "type": "string"
-                },
                 "color": {
                     "type": "string"
                 },
@@ -6829,9 +6832,6 @@ const docTemplate = `{
                 "date": {
                     "type": "string"
                 },
-                "diagnosis": {
-                    "type": "string"
-                },
                 "id": {
                     "type": "string"
                 },
@@ -6839,12 +6839,6 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "nextDate": {
-                    "type": "string"
-                },
-                "notes": {
-                    "type": "string"
-                },
-                "vetName": {
                     "type": "string"
                 }
             }

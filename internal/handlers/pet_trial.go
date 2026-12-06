@@ -13,11 +13,33 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Free trial: one month of the digital passport, once per pet, for a
+// Free trial: three months of the digital passport, once per pet, for a
 // pet that has never been paid for and isn't active right now.
 
-// trialDays is the length of the free trial.
-const trialDays = 30
+// trialMonths is the length of the free trial, in calendar months.
+const trialMonths = 3
+
+// trialExpiry is the last day of a trial started at now: the same day
+// trialMonths later, or that month's last day when it is shorter
+// (30 Nov → 28/29 Feb, not 2 Mar).
+func trialExpiry(now time.Time) time.Time {
+	now = now.In(georgia)
+	y, m, d := now.Date()
+	target := m + trialMonths
+	last := time.Date(y, target+1, 0, 0, 0, 0, 0, georgia).Day()
+	if d > last {
+		d = last
+	}
+	return time.Date(y, target, d, 0, 0, 0, 0, georgia)
+}
+
+// trialDays is how many days a trial started now would last; older app
+// builds show it as "N days free".
+func trialDays(now time.Time) int {
+	now = now.In(georgia)
+	today := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, georgia)
+	return int(trialExpiry(now).Sub(today).Hours()/24 + 0.5)
+}
 
 const codeTrialUnavailable = "trial_unavailable"
 
@@ -30,7 +52,7 @@ type StartTrialResponse struct {
 
 var errTrialUnavailable = errors.New("trial unavailable")
 
-// trialAvailable reports whether the pet may still start its free month:
+// trialAvailable reports whether the pet may still start its free trial:
 // no trial used yet, no successful payment ever, not active now.
 func trialAvailable(db *gorm.DB, pet models.Pet) bool {
 	if subscriptionStatus(pet) == "active" {
@@ -45,8 +67,8 @@ func trialAvailable(db *gorm.DB, pet models.Pet) bool {
 	return n == 0
 }
 
-// StartTrial activates a pet's free month.
-// @Summary Start the pet's free trial month
+// StartTrial activates a pet's free trial.
+// @Summary Start the pet's free trial
 // @Tags owner
 // @Produce json
 // @Security BearerAuth
@@ -63,7 +85,7 @@ func (h *OwnerPortalHandler) StartTrial(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 
-	expiry := time.Now().In(georgia).AddDate(0, 0, trialDays).Format("2006-01-02")
+	expiry := trialExpiry(time.Now()).Format("2006-01-02")
 	err = h.db.Transaction(func(tx *gorm.DB) error {
 		// Lock the pet so two taps can't both pass the check.
 		var locked models.Pet

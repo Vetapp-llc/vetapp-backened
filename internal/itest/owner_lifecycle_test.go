@@ -260,17 +260,31 @@ func TestOwnerFreeTrialOncePerPet(t *testing.T) {
 
 	var detail struct {
 		TrialAvailable     bool   `json:"trialAvailable"`
+		TrialMonths        int    `json:"trialMonths"`
 		TrialDays          int    `json:"trialDays"`
 		SubscriptionStatus string `json:"subscriptionStatus"`
 	}
 	r := call(t, owner, "GET", path, nil)
 	expect(t, r, http.StatusOK)
 	r.json(t, &detail)
-	if !detail.TrialAvailable || detail.TrialDays != 30 {
+	if !detail.TrialAvailable || detail.TrialMonths != 3 || detail.TrialDays < 89 || detail.TrialDays > 92 {
 		t.Fatalf("before trial: %+v", detail)
 	}
 
-	expect(t, call(t, owner, "POST", path+"/trial", nil), http.StatusOK)
+	r = call(t, owner, "POST", path+"/trial", nil)
+	expect(t, r, http.StatusOK)
+	var started struct {
+		Expiry string `json:"expiry"`
+	}
+	r.json(t, &started)
+	var birth2 string
+	must(t, db.Raw("SELECT birth2 FROM pets WHERE id = ?", petA).Scan(&birth2).Error)
+	if birth2 != started.Expiry {
+		t.Fatalf("pet expiry %q, trial said %q", birth2, started.Expiry)
+	}
+	if end, err := time.Parse("2006-01-02", started.Expiry); err != nil || end.Before(time.Now().AddDate(0, 3, -4)) {
+		t.Fatalf("trial ends %q, want ~3 months from now", started.Expiry)
+	}
 	r = call(t, owner, "GET", path, nil)
 	r.json(t, &detail)
 	if detail.TrialAvailable || detail.SubscriptionStatus != "active" {
