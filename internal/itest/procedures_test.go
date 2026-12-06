@@ -43,20 +43,24 @@ func TestProcedureCreateRejectsBadInput(t *testing.T) {
 		{"uuid": fmt.Sprint(petA), "tp": 1, "date2": "soon"},
 		{"uuid": fmt.Sprint(petA), "tp": 1, "vetname": fmt.Sprint(vetB)}, // vet of another clinic
 		{"uuid": fmt.Sprint(petA), "tp": 115},                            // chip number missing
+		{"uuid": fmt.Sprint(petA), "tp": 1, "price": "40 ლარი"},          // not a number
 	}
 	for i, body := range cases {
+		if _, ok := body["price"]; !ok {
+			body["price"] = "10" // each case fails for its own reason
+		}
 		if r := call(t, vetA, "POST", "/api/procedures", body); r.Code != http.StatusBadRequest {
 			t.Errorf("case %d: status %d, want 400; %s", i, r.Code, r.Body)
 		}
 	}
-	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": "999999", "tp": 1}), http.StatusNotFound)
+	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": "999999", "tp": 1}), http.StatusNotFound)
 	// Admins have no clinic to record under.
-	expect(t, call(t, admin, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 1}), http.StatusBadRequest)
+	expect(t, call(t, admin, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petA), "tp": 1}), http.StatusBadRequest)
 }
 
 func TestProcedureCreateAttributesChosenVet(t *testing.T) {
 	reset(t)
-	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108, "vetname": fmt.Sprint(vetA2)})
+	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petA), "tp": 108, "vetname": fmt.Sprint(vetA2)})
 	expect(t, r, http.StatusCreated)
 	var p models.Procedure
 	r.json(t, &p)
@@ -71,15 +75,15 @@ func TestProcedureCreateAttributesChosenVet(t *testing.T) {
 // wrote it, and that clinic can then open the pet.
 func TestProcedureOnForeignPet(t *testing.T) {
 	reset(t)
-	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petB), "tp": 108}), http.StatusNotFound)
-	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petB), "tp": 115, "chip": "1", "owner": "00000000000"}), http.StatusNotFound)
+	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petB), "tp": 108}), http.StatusNotFound)
+	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petB), "tp": 115, "chip": "1", "owner": "00000000000"}), http.StatusNotFound)
 	var pet models.Pet
 	must(t, db.First(&pet, petB).Error)
 	if pet.Chip != "" {
 		t.Fatalf("chip overwritten without access: %q", pet.Chip)
 	}
 
-	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petB), "tp": 108, "owner": ownerID})
+	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petB), "tp": 108, "owner": ownerID})
 	expect(t, r, http.StatusCreated)
 	var p models.Procedure
 	r.json(t, &p)
@@ -92,10 +96,10 @@ func TestProcedureOnForeignPet(t *testing.T) {
 func TestMicrochipAndSterilisationUpdatePet(t *testing.T) {
 	reset(t)
 	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{
-		"uuid": fmt.Sprint(petA), "tp": 115, "date": "2026-09-20", "chip": "268000000012345",
+		"price": "10", "uuid": fmt.Sprint(petA), "tp": 115, "date": "2026-09-20", "chip": "268000000012345",
 	}), http.StatusCreated)
 	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{
-		"uuid": fmt.Sprint(petA), "tp": 110, "date": "2026-09-21", "vac": "კასტრაცია",
+		"price": "10", "uuid": fmt.Sprint(petA), "tp": 110, "date": "2026-09-21", "vac": "კასტრაცია",
 	}), http.StatusCreated)
 	var pet models.Pet
 	must(t, db.First(&pet, petA).Error)
@@ -169,4 +173,19 @@ func TestPaidProcedureIsLocked(t *testing.T) {
 
 	unpaid := insertProc(t, models.Procedure{UUID: fmt.Sprint(petA), TP: 1, SK: clinicA, Phone: "0", Date: "2026-09-24"})
 	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/procedures/%d", unpaid.ID), nil), http.StatusOK)
+}
+
+// A clinic procedure needs a price: an empty one used to be saved as 0,
+// and clinics without a price list recorded paid visits at 0 ₾ unnoticed.
+func TestProcedureCreateRequiresPrice(t *testing.T) {
+	reset(t)
+	for _, price := range []interface{}{nil, "", "  "} {
+		body := map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108}
+		if price != nil {
+			body["price"] = price
+		}
+		expect(t, call(t, vetA, "POST", "/api/procedures", body), http.StatusBadRequest)
+	}
+	// Free on purpose is fine.
+	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108, "price": "0"}), http.StatusCreated)
 }
