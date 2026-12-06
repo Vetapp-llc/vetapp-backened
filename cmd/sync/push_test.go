@@ -36,7 +36,7 @@ func TestDecide(t *testing.T) {
 		{"new", "old", "old", true, takeApp}, // only the app changed it
 		{"old", "new", "old", true, takePHP}, // only PHP changed it
 		{"one", "two", "old", true, clash},   // both changed it
-		{"new", "old", "", false, takeApp},   // pre-029 edit: app wins, as before
+		{"new", "old", "", false, clash},     // pre-029 edit: nobody knows who changed it
 		{"a", "a", "", false, keepBoth},
 	}
 	for _, c := range cases {
@@ -140,5 +140,37 @@ func TestTranslateForward(t *testing.T) {
 	translateForward("vaccination", []string{"id", "uuid", "name"}, batch)
 	if batch[0][1] != "1000000004" || batch[1][1] != "12" {
 		t.Fatalf("got %v", batch)
+	}
+}
+
+func TestCmpValEmpties(t *testing.T) {
+	for _, v := range []any{nil, "", "0000-00-00", "0000-00-00 00:00:00"} {
+		if cmpVal(v) != "" {
+			t.Errorf("cmpVal(%#v) = %q, want empty", v, cmpVal(v))
+		}
+	}
+	if cmpVal("0") == "" {
+		t.Error("0 is a value, not empty")
+	}
+}
+
+func TestMySQLValuesUpdateClearsDefaultedColumn(t *testing.T) {
+	m := &tableMeta{cols: []colInfo{{name: "s", myType: "varchar", hasDefault: true}, {name: "d", myType: "date", hasDefault: true}}}
+	p := &pusher{}
+	names, _ := p.mysqlValues(m, row{"s": nil, "d": nil}, []string{"s", "d"}, true)
+	if len(names) != 0 {
+		t.Fatalf("insert should leave defaulted empties to MySQL, got %v", names)
+	}
+	names, vals := p.mysqlValues(m, row{"s": nil, "d": nil}, []string{"s", "d"}, false)
+	if len(names) != 2 || vals[0] != "" || vals[1] != "0000-00-00" {
+		t.Fatalf("update must write the cleared value, got %v %v", names, vals)
+	}
+}
+
+func TestMyGuard(t *testing.T) {
+	m := &tableMeta{cols: []colInfo{{name: "a"}, {name: "b"}}}
+	where, args := myGuard(m, 7, row{"a": "x", "b": nil})
+	if where != "id = ? AND BINARY `a` <=> ? AND BINARY `b` <=> ?" || len(args) != 3 || args[0] != int64(7) || args[1] != "x" || args[2] != nil {
+		t.Fatalf("got %q %#v", where, args)
 	}
 }

@@ -52,7 +52,7 @@ import (
 
 	"github.com/joho/godotenv"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -162,7 +162,15 @@ func main() {
 		log.Println("=== MySQL → Supabase Incremental Sync ===")
 	}
 
-	my, err := sql.Open("mysql", mysqlDSN)
+	// clientFoundRows: an UPDATE reports rows MATCHED, not rows changed, so
+	// the push's guarded writes (push.go myGuard) can tell "row moved" from
+	// "same value".
+	myCfg, err := mysql.ParseDSN(mysqlDSN)
+	if err != nil {
+		log.Fatalf("SYNC_MYSQL_DSN: %v", err)
+	}
+	myCfg.ClientFoundRows = true
+	my, err := sql.Open("mysql", myCfg.FormatDSN())
 	if err != nil {
 		log.Fatalf("MySQL connect: %v", err)
 	}
@@ -188,6 +196,15 @@ func main() {
 		if err := lockConn.QueryRowContext(context.Background(), `SELECT GET_LOCK('vetapp-sync', 0)`).Scan(&got); err != nil || got.Int64 != 1 {
 			log.Fatal("another sync is running (MySQL lock 'vetapp-sync' is held) — try again later")
 		}
+		// Keep the lock's connection busy: an idle one can be dropped by
+		// the server's wait_timeout, silently releasing the lock.
+		go func() {
+			for range time.Tick(time.Minute) {
+				if err := lockConn.PingContext(context.Background()); err != nil {
+					log.Fatalf("lost the MySQL connection holding the sync lock: %v — stopping", err)
+				}
+			}
+		}()
 	}
 
 	if *undo != "" {

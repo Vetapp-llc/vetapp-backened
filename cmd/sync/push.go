@@ -112,7 +112,7 @@ var testEmails = map[string]bool{
 var (
 	maxPushInserts = 300
 	maxPushUpdates = 200
-	maxPushDeletes = 10
+	maxPushDeletes = 30
 	maxPullUpdates = 1000
 )
 
@@ -264,14 +264,20 @@ func canon(s string) string {
 }
 
 // cmpVal renders a value for cross-database comparison.
+//
+// NULL, ” and MySQL's zero date all mean "empty": PHP stores ” or
+// 0000-00-00 where Postgres has NULL, and toMySQL writes them that way.
 func cmpVal(v any) string {
 	switch x := v.(type) {
 	case nil:
-		return "\x00null"
+		return ""
+	case string:
+		if strings.HasPrefix(x, "0000-00-00") {
+			return ""
+		}
+		return canon(x)
 	case []byte:
 		return "hex:" + hex.EncodeToString(x)
-	case string:
-		return canon(x)
 	}
 	return canon(fmt.Sprint(v))
 }
@@ -731,13 +737,15 @@ const (
 
 // decide picks a side for one column from the app value, the PHP value
 // and the value both started from. Without a base (an edit made before
-// migration 029) the app wins, as the forward sync has always done.
+// migration 029) nobody can tell which side changed a differing field,
+// so it is a clash: guessing "app wins" could blank a microchip PHP
+// registered after the app's edit.
 func decide(app, php, base string, hasBase bool) colChoice {
 	switch {
 	case app == php:
 		return keepBoth
 	case !hasBase:
-		return takeApp
+		return clash
 	case php == base:
 		return takeApp
 	case app == base:
@@ -882,6 +890,12 @@ func runPush(my, pg *sql.DB, anytime bool) pushResult {
 	if !p.recoverPending() {
 		return pushFailed
 	}
+	if n := countEarlyRows(my, pg); n > 0 {
+		// Their ids are the ones MySQL hands out next: a pushed row would
+		// take one, and references to the early row would point at it.
+		log.Printf("  push refused: %d app row(s) from before migration 016 still sit in MySQL's id range — run --relocate-app-rows first", n)
+		return pushRefused
+	}
 	if err := p.buildExclusions(); err != nil {
 		log.Printf("  push stopped: %v", err)
 		return pushRefused
@@ -917,15 +931,22 @@ func runPush(my, pg *sql.DB, anytime bool) pushResult {
 		return pushOK
 	}
 
-	// One connection for every MySQL write, in PHP's time zone. (The
-	// whole run already holds the 'vetapp-sync' lock; see main.)
+	// One connection for every MySQL write. (The whole run also holds the
+	// 'vetapp-sync' lock; see main.) Times are read and written in the
+	// server's own time zone, as PHP and the forward pass see them.
 	ctx := contextBackground()
 	if p.myConn, err = my.Conn(ctx); err != nil {
 		log.Printf("  push stopped: %v", err)
 		return pushRefused
 	}
 	defer p.myConn.Close()
-	p.myConn.ExecContext(ctx, `SET time_zone = '+04:00'`)
+	// Writes go through one connection that holds its own lock: if the
+	// connection drops, the lock goes with it and so does every later write.
+	var got sql.NullInt64
+	if err := p.myConn.QueryRowContext(ctx, `SELECT GET_LOCK('vetapp-sync-push', 0)`).Scan(&got); err != nil || got.Int64 != 1 {
+		log.Println("  push stopped: another push holds the MySQL lock 'vetapp-sync-push'")
+		return pushRefused
+	}
 	p.recordRun("running")
 
 	failed, refusedRows := false, 0
@@ -934,6 +955,8 @@ func runPush(my, pg *sql.DB, anytime bool) pushResult {
 		var rj rejected
 		switch {
 		case err == nil:
+		case errors.Is(err, errMoved):
+			p.conflict(a.table, a.appID, a.mysqlID, a.kind+" not done: the row changed while the sync ran; next run retries")
 		case errors.As(err, &rj):
 			refusedRows++
 			p.conflict(a.table, a.appID, a.mysqlID, fmt.Sprintf("%s skipped, %v", a.kind, err))
@@ -975,7 +998,7 @@ func (p *pusher) recoverPending() bool {
 				log.Printf("  push stopped: pending %s app id %d has no recorded values — needs a person", t, e.appID)
 				return false
 			}
-			cands, err := readMy(p.my, m, fmt.Sprintf("id > %d ORDER BY id LIMIT 500", e.mysqlMaxBefore))
+			cands, err := readMy(p.my, m, fmt.Sprintf("id > %d", e.mysqlMaxBefore))
 			if err != nil {
 				log.Printf("  push stopped: %v", err)
 				return false
@@ -988,6 +1011,15 @@ func (p *pusher) recoverPending() bool {
 			}
 			switch len(match) {
 			case 0:
+				if len(cands) > 0 {
+					// Newer rows exist but none matches: it may be there,
+					// altered (PHP edited it, MySQL truncated a value). Inserting
+					// again could duplicate it.
+					log.Printf("  push stopped: pending %s app id %d — no MySQL row above id %d matches it exactly, but %d newer row(s) exist. "+
+						"Check them by hand: if it is there, set sync_id_map.mysql_id and state='done'; if not, delete the pending entry.",
+						t, e.appID, e.mysqlMaxBefore, len(cands))
+					return false
+				}
 				log.Printf("  recovered: %s app id %d was not written to MySQL; it will be inserted again", t, e.appID)
 				if !dryRun {
 					p.pg.Exec(`DELETE FROM vetapp_private.sync_id_map WHERE table_name = $1 AND app_id = $2 AND state = 'pending'`, t, e.appID)
@@ -1029,12 +1061,6 @@ func (p *pusher) diffIntended(m *tableMeta, intended, myRow row) []string {
 			continue
 		}
 		a, b := cmpVal(iv), cmpVal(myRow[c.name])
-		if a == "\x00null" {
-			a = ""
-		}
-		if b == "\x00null" {
-			b = ""
-		}
 		if a != b {
 			out = append(out, c.name)
 		}
@@ -1114,6 +1140,12 @@ func (p *pusher) buildPlan() error {
 				log.Printf("  skip %s %d this run: %s", t, id, why)
 				continue
 			}
+			if t == "memberlogin_members" {
+				if dup := p.existingAccount(r); dup != "" {
+					p.conflict(t, id, 0, "not copied: PHP already has an account with this "+dup+" — merge them by hand")
+					continue
+				}
+			}
 			if p.planned[t] == nil {
 				p.planned[t] = map[int64]bool{}
 			}
@@ -1188,6 +1220,39 @@ func (p *pusher) buildPlan() error {
 		return false
 	})
 	return nil
+}
+
+// existingAccount says which identifier of a new app account PHP already
+// has ("email" or "personal ID"), or "".
+func (p *pusher) existingAccount(r row) string {
+	for col, what := range map[string]string{"email": "email", "last_name": "personal ID"} {
+		v, _ := r[col].(string)
+		if v = strings.TrimSpace(v); v == "" {
+			continue
+		}
+		var n int
+		if p.my.QueryRow(fmt.Sprintf("SELECT COUNT(*) FROM memberlogin_members WHERE `%s` = ?", col), v).Scan(&n) == nil && n > 0 {
+			return what
+		}
+	}
+	return ""
+}
+
+// countEarlyRows counts app rows created before migration 016 (ids above
+// MySQL's highest, below the app range); see handleEarlyAppRows.
+func countEarlyRows(my, pg *sql.DB) int {
+	n := 0
+	for _, t := range relocatable {
+		var myMax int64
+		if err := my.QueryRow(fmt.Sprintf("SELECT COALESCE(MAX(id), 0) FROM `%s`", t)).Scan(&myMax); err != nil {
+			continue
+		}
+		var c int
+		if pg.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM %q WHERE id > $1 AND id < $2`, t), myMax, appIDBase).Scan(&c) == nil {
+			n += c
+		}
+	}
+	return n
 }
 
 func pushIndex(t string) int {
@@ -1435,18 +1500,137 @@ func nullJSON(b []byte) any {
 	return string(b)
 }
 
-func (p *pusher) saveMap(t string, e *mapEntry) error {
-	var myID any
-	if e.mysqlID != 0 {
-		myID = e.mysqlID
+// mysqlValues converts a MySQL-space row for writing the given columns.
+// On INSERT an empty NOT NULL column with a default is left to MySQL; on
+// UPDATE it is written as the column type's empty value (the app cleared it).
+func (p *pusher) mysqlValues(m *tableMeta, r row, cols []string, insert bool) (names []string, vals []any) {
+	for _, name := range cols {
+		c, _ := m.col(name)
+		if !insert {
+			c.hasDefault = false
+		}
+		if out, ok := toMySQL(c, r[name]); ok {
+			names = append(names, name)
+			vals = append(vals, out)
+		}
 	}
-	_, err := p.pg.Exec(`INSERT INTO vetapp_private.sync_id_map (table_name, app_id, mysql_id, state, mysql_max_before, intended, pg_hash, my_hash, updated_at)
-		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, NOW())
-		ON CONFLICT (table_name, app_id) DO UPDATE SET mysql_id = EXCLUDED.mysql_id, state = EXCLUDED.state,
-			mysql_max_before = EXCLUDED.mysql_max_before, intended = EXCLUDED.intended,
-			pg_hash = EXCLUDED.pg_hash, my_hash = EXCLUDED.my_hash, updated_at = NOW()`,
-		t, e.appID, myID, e.state, e.mysqlMaxBefore, nullJSON(rowToJSON(e.intended)), e.pgHash, e.myHash)
-	return err
+	return
+}
+
+func allCols(m *tableMeta) []string {
+	out := make([]string, len(m.cols))
+	for i, c := range m.cols {
+		out[i] = c.name
+	}
+	return out
+}
+
+// errMoved: the row changed between our read and our write; nothing was written.
+var errMoved = errors.New("changed while the sync ran")
+
+// myGuard is a WHERE clause matching the MySQL row exactly as it was read
+// (byte for byte, NULLs included), so a write lands only if nobody changed
+// the row in between. One statement, so atomic even on MyISAM.
+func myGuard(m *tableMeta, id int64, old row) (string, []any) {
+	parts := []string{"id = ?"}
+	args := []any{id}
+	for _, c := range m.cols {
+		parts = append(parts, "BINARY `"+c.name+"` <=> ?")
+		args = append(args, old[c.name])
+	}
+	return strings.Join(parts, " AND "), args
+}
+
+// writeMySQL updates the given columns of a MySQL row, if the row is still
+// `old`. It returns the row as written.
+func (p *pusher) writeMySQL(m *tableMeta, id int64, old, mr row, cols []string) (row, error) {
+	names, vals := p.mysqlValues(m, mr, cols, false)
+	expected := row{}
+	for k, v := range old {
+		expected[k] = v
+	}
+	if len(names) == 0 {
+		return expected, nil
+	}
+	sets := make([]string, len(names))
+	for i, n := range names {
+		sets[i] = "`" + n + "` = ?"
+		if vals[i] == nil {
+			expected[n] = nil
+		} else {
+			expected[n] = fmt.Sprint(vals[i])
+		}
+	}
+	where, wargs := myGuard(m, id, old)
+	res, err := p.myExec(fmt.Sprintf("UPDATE `%s` SET %s WHERE %s LIMIT 1", m.name, strings.Join(sets, ", "), where), append(vals, wargs...)...)
+	if err != nil {
+		return nil, asRejected(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 { // clientFoundRows: matched rows
+		return nil, errMoved
+	}
+	return expected, nil
+}
+
+// deleteMySQL deletes a MySQL row if it is still `old`.
+func (p *pusher) deleteMySQL(m *tableMeta, id int64, old row) error {
+	where, wargs := myGuard(m, id, old)
+	res, err := p.myExec(fmt.Sprintf("DELETE FROM `%s` WHERE %s LIMIT 1", m.name, where), wargs...)
+	if err != nil {
+		return asRejected(err)
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return errMoved
+	}
+	return nil
+}
+
+// writePG updates the given columns of an app row from a MySQL row
+// (references already in app space), as the sync's own write — only if
+// the row still hashes to expectHash. The check and the write share one
+// transaction holding the table's sync lock (migration 017), which every
+// app write waits for, so nothing can slip in between. Returns the row as
+// written.
+func (p *pusher) writePG(m *tableMeta, id int64, ar row, cols []string, expectHash string) (row, error) {
+	tx, err := p.pg.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`SET LOCAL vetapp.sync = 'on'`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('vetapp-sync|' || $1))`, m.name); err != nil {
+		return nil, err
+	}
+	cur, err := readPG(tx, m, fmt.Sprintf("id = %d", id))
+	if err != nil {
+		return nil, err
+	}
+	if cur[id] == nil || rowHash(m, cur[id]) != expectHash {
+		return nil, errMoved
+	}
+	if len(cols) > 0 {
+		sets := make([]string, len(cols))
+		vals := make([]any, len(cols))
+		for i, n := range cols {
+			c, _ := m.col(n)
+			sets[i] = fmt.Sprintf("%q = $%d", n, i+1)
+			vals[i] = toPG(c, ar[n])
+		}
+		q := fmt.Sprintf(`UPDATE %q SET %s WHERE id = $%d`, m.name, strings.Join(sets, ", "), len(cols)+1)
+		if _, err := tx.Exec(q, append(vals, id)...); err != nil {
+			return nil, err
+		}
+	}
+	after, err := readPG(tx, m, fmt.Sprintf("id = %d", id))
+	if err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return after[id], nil
 }
 
 func (p *pusher) myExec(q string, args ...any) (sql.Result, error) {
@@ -1469,25 +1653,34 @@ func (p *pusher) pgRead(m *tableMeta, id int64) (row, error) {
 	return rows[id], nil
 }
 
-// mysqlValues converts a MySQL-space row for writing the given columns.
-func (p *pusher) mysqlValues(m *tableMeta, r row, cols []string) (names []string, vals []any) {
-	for _, name := range cols {
-		c, _ := m.col(name)
-		v := r[name]
-		if out, ok := toMySQL(c, v); ok {
-			names = append(names, name)
-			vals = append(vals, out)
-		}
+// savePending records an insert about to happen. It must create the
+// entry: if one already exists, another run is (or was) inserting the
+// same row.
+func (p *pusher) savePending(t string, e *mapEntry) error {
+	res, err := p.pg.Exec(`INSERT INTO vetapp_private.sync_id_map (table_name, app_id, state, mysql_max_before, intended, updated_at)
+		VALUES ($1, $2, 'pending', $3, $4::jsonb, NOW()) ON CONFLICT DO NOTHING`,
+		t, e.appID, e.mysqlMaxBefore, nullJSON(rowToJSON(e.intended)))
+	if err != nil {
+		return err
 	}
-	return
+	if n, _ := res.RowsAffected(); n != 1 {
+		return fmt.Errorf("%s app id %d is already in sync_id_map — another sync run?", t, e.appID)
+	}
+	return nil
 }
 
-func allCols(m *tableMeta) []string {
-	out := make([]string, len(m.cols))
-	for i, c := range m.cols {
-		out[i] = c.name
+func (p *pusher) saveMap(t string, e *mapEntry) error {
+	var myID any
+	if e.mysqlID != 0 {
+		myID = e.mysqlID
 	}
-	return out
+	_, err := p.pg.Exec(`INSERT INTO vetapp_private.sync_id_map (table_name, app_id, mysql_id, state, mysql_max_before, intended, pg_hash, my_hash, updated_at)
+		VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, NOW())
+		ON CONFLICT (table_name, app_id) DO UPDATE SET mysql_id = EXCLUDED.mysql_id, state = EXCLUDED.state,
+			mysql_max_before = EXCLUDED.mysql_max_before, intended = EXCLUDED.intended,
+			pg_hash = EXCLUDED.pg_hash, my_hash = EXCLUDED.my_hash, updated_at = NOW()`,
+		t, e.appID, myID, e.state, e.mysqlMaxBefore, nullJSON(rowToJSON(e.intended)), e.pgHash, e.myHash)
+	return err
 }
 
 func (p *pusher) execute(a pushAction) error {
@@ -1506,7 +1699,11 @@ func (p *pusher) execute(a pushAction) error {
 	case "delete_legacy":
 		return p.doDeleteLegacy(m, a)
 	case "clear":
-		return p.clearChange(a, nil)
+		myRow, err := p.myRead(m, a.appID)
+		if err != nil {
+			return err
+		}
+		return p.clearChange(a, p.toAppSpace(a.table, myRow))
 	case "rehash":
 		e := p.im.byApp[a.table][a.appID]
 		pgRow, err := p.pgRead(m, a.appID)
@@ -1516,6 +1713,9 @@ func (p *pusher) execute(a pushAction) error {
 		myRow, err := p.myRead(m, e.mysqlID)
 		if err != nil || myRow == nil {
 			return err
+		}
+		if mr, _ := p.toMySQLSpace(a.table, pgRow); len(p.diffCols(m, mr, myRow)) > 0 {
+			return errMoved
 		}
 		e.pgHash, e.myHash = rowHash(m, pgRow), rowHash(m, myRow)
 		return p.saveMap(a.table, e)
@@ -1545,7 +1745,7 @@ func (p *pusher) doInsert(m *tableMeta, a pushAction) error {
 		log.Printf("  skip %s %d: %v", a.table, a.appID, unresolved)
 		return nil
 	}
-	names, vals := p.mysqlValues(m, mr, allCols(m))
+	names, vals := p.mysqlValues(m, mr, allCols(m), true)
 	if a.table == "memberlogin_members" {
 		var pw []byte
 		if err := p.pg.QueryRow(`SELECT password FROM memberlogin_members WHERE id = $1`, a.appID).Scan(&pw); err != nil {
@@ -1571,7 +1771,7 @@ func (p *pusher) doInsert(m *tableMeta, a pushAction) error {
 		}
 	}
 	e := &mapEntry{appID: a.appID, state: "pending", mysqlMaxBefore: maxBefore, intended: intended}
-	if err := p.saveMap(a.table, e); err != nil {
+	if err := p.savePending(a.table, e); err != nil {
 		return err
 	}
 	quoted := make([]string, len(names))
@@ -1581,9 +1781,15 @@ func (p *pusher) doInsert(m *tableMeta, a pushAction) error {
 	res, err := p.myExec(fmt.Sprintf("INSERT INTO `%s` (%s) VALUES (%s)", a.table, strings.Join(quoted, ", "),
 		strings.TrimSuffix(strings.Repeat("?, ", len(names)), ", ")), vals...)
 	if err != nil {
-		// Nothing reached MySQL: forget the pending entry.
-		p.pg.Exec(`DELETE FROM vetapp_private.sync_id_map WHERE table_name = $1 AND app_id = $2 AND state = 'pending'`, a.table, a.appID)
-		return asRejected(err)
+		var me *mysql.MySQLError
+		if errors.As(err, &me) {
+			// MySQL refused the statement, so nothing was written.
+			p.pg.Exec(`DELETE FROM vetapp_private.sync_id_map WHERE table_name = $1 AND app_id = $2 AND state = 'pending'`, a.table, a.appID)
+			return rejected{err}
+		}
+		// A lost connection may come after MySQL ran the insert: keep the
+		// pending entry for the next run to settle, and stop.
+		return fmt.Errorf("insert of %s app id %d: outcome unknown (next run will check): %w", a.table, a.appID, err)
 	}
 	newID, err := res.LastInsertId()
 	if err != nil {
@@ -1604,38 +1810,6 @@ func (p *pusher) doInsert(m *tableMeta, a pushAction) error {
 	return p.logAction(a.table, "mysql", "insert", newID, a.appID, nil, myRow, "")
 }
 
-// writeMySQL updates the given columns of a MySQL row from a MySQL-space row.
-func (p *pusher) writeMySQL(m *tableMeta, id int64, mr row, cols []string) error {
-	names, vals := p.mysqlValues(m, mr, cols)
-	if len(names) == 0 {
-		return nil
-	}
-	sets := make([]string, len(names))
-	for i, n := range names {
-		sets[i] = "`" + n + "` = ?"
-	}
-	_, err := p.myExec(fmt.Sprintf("UPDATE `%s` SET %s WHERE id = ? LIMIT 1", m.name, strings.Join(sets, ", ")), append(vals, id)...)
-	return asRejected(err)
-}
-
-// writePG updates the given columns of a Postgres row from a MySQL row
-// (references already in app space), as the sync's own write.
-func (p *pusher) writePG(m *tableMeta, id int64, ar row, cols []string) error {
-	if len(cols) == 0 {
-		return nil
-	}
-	sets := make([]string, len(cols))
-	vals := make([]any, len(cols))
-	for i, n := range cols {
-		c, _ := m.col(n)
-		v := ar[n]
-		sets[i] = fmt.Sprintf("%q = $%d", n, i+1)
-		vals[i] = toPG(c, v)
-	}
-	q := fmt.Sprintf(`UPDATE %q SET %s WHERE id = $%d`, m.name, strings.Join(sets, ", "), len(cols)+1)
-	return execAsSync(p.pg, m.name, q, append(vals, id)...)
-}
-
 func (p *pusher) doUpdate(m *tableMeta, a pushAction) error {
 	e := p.im.byApp[a.table][a.appID]
 	pgRow, err := p.pgRead(m, a.appID)
@@ -1647,8 +1821,7 @@ func (p *pusher) doUpdate(m *tableMeta, a pushAction) error {
 		return err
 	}
 	if myRow == nil || rowHash(m, myRow) != e.myHash {
-		p.conflict(a.table, a.appID, e.mysqlID, "PHP changed it while the sync ran")
-		return nil
+		return errMoved
 	}
 	mr, unresolved := p.toMySQLSpace(a.table, pgRow)
 	if len(unresolved) > 0 {
@@ -1660,18 +1833,17 @@ func (p *pusher) doUpdate(m *tableMeta, a pushAction) error {
 	if err != nil {
 		return err
 	}
-	if err := p.writeMySQL(m, e.mysqlID, mr, cols); err != nil {
+	written, err := p.writeMySQL(m, e.mysqlID, myRow, mr, cols)
+	if err != nil {
 		p.dropLog(logID)
 		return err
 	}
-	after, err := p.myRead(m, e.mysqlID)
-	if err != nil || after == nil {
-		return fmt.Errorf("updated MySQL id %d but cannot read it back: %v", e.mysqlID, err)
-	}
-	if err := p.setAfter(logID, after); err != nil {
+	if err := p.setAfter(logID, written); err != nil {
 		return err
 	}
-	e.pgHash, e.myHash = rowHash(m, pgRow), rowHash(m, after)
+	// Hash what was pushed / written, not a re-read: an edit landing on
+	// either side after this point must still show up as a change.
+	e.pgHash, e.myHash = rowHash(m, pgRow), rowHash(m, written)
 	p.st(a.table).Updated++
 	return p.saveMap(a.table, e)
 }
@@ -1683,8 +1855,7 @@ func (p *pusher) doPull(m *tableMeta, a pushAction) error {
 		return err
 	}
 	if rowHash(m, pgRow) != e.pgHash {
-		p.conflict(a.table, a.appID, e.mysqlID, "the app changed it while the sync ran")
-		return nil
+		return errMoved
 	}
 	myRow, err := p.myRead(m, e.mysqlID)
 	if err != nil || myRow == nil {
@@ -1697,12 +1868,10 @@ func (p *pusher) doPull(m *tableMeta, a pushAction) error {
 	if err != nil {
 		return err
 	}
-	if err := p.writePG(m, a.appID, ar, cols); err != nil {
+	after, err := p.writePG(m, a.appID, ar, cols, e.pgHash)
+	if err != nil {
+		p.dropLog(logID)
 		return err
-	}
-	after, err := p.pgRead(m, a.appID)
-	if err != nil || after == nil {
-		return fmt.Errorf("pulled into app id %d but cannot read it back: %v", a.appID, err)
 	}
 	if err := p.setAfter(logID, after); err != nil {
 		return err
@@ -1737,45 +1906,56 @@ func (p *pusher) doMerge(m *tableMeta, a pushAction) error {
 		p.conflict(a.table, a.appID, a.mysqlID, "same field changed in both systems: "+strings.Join(clashes, ", "))
 		return nil
 	}
+	agreed := myRow
 	if len(toMy) > 0 {
 		logID, err := p.logEntry(a.table, "mysql", "merge", a.mysqlID, a.appID, myRow, nil, strings.Join(toMy, ","))
 		if err != nil {
 			return err
 		}
-		if err := p.writeMySQL(m, a.mysqlID, pm, toMy); err != nil {
+		written, err := p.writeMySQL(m, a.mysqlID, myRow, pm, toMy)
+		if err != nil {
 			p.dropLog(logID)
 			return err
 		}
-		if after, err := p.myRead(m, a.mysqlID); err == nil && after != nil {
-			p.setAfter(logID, after)
-		}
+		p.setAfter(logID, written)
+		agreed = written
 	}
 	if len(toPG) > 0 {
 		logID, err := p.logEntry(a.table, "pg", "merge", a.appID, a.appID, pgRow, nil, strings.Join(toPG, ","))
 		if err != nil {
 			return err
 		}
-		if err := p.writePG(m, a.appID, p.toAppSpace(a.table, myRow), toPG); err != nil {
+		after, err := p.writePG(m, a.appID, p.toAppSpace(a.table, myRow), toPG, rowHash(m, pgRow))
+		if err != nil {
+			// MySQL may already have its half; the entry stays, so the
+			// next run merges again from the same base.
+			p.dropLog(logID)
 			return err
 		}
-		if after, err := p.pgRead(m, a.appID); err == nil && after != nil {
-			p.setAfter(logID, after)
-		}
+		p.setAfter(logID, after)
 	}
 	p.st(a.table).Merged++
-	return p.clearChange(a, nil)
+	return p.clearChange(a, p.toAppSpace(a.table, agreed))
 }
 
 // clearChange removes the app_changes entry once both sides agree, so
-// PHP's later edits of the row flow into the app again. An app edit made
-// after we read the row (changed_at moved) keeps its entry.
-func (p *pusher) clearChange(a pushAction, _ row) error {
+// PHP's later edits of the row flow into the app again. If the entry has
+// to stay (an app edit landed after we read the row, or a member's
+// passwords differ), its base moves to `agreed`, the state both systems
+// now share, so the next merge starts from there.
+func (p *pusher) clearChange(a pushAction, agreed row) error {
+	keepBase := func() error {
+		if agreed == nil {
+			return nil
+		}
+		_, err := p.pg.Exec(`UPDATE app_changes SET base_row = $3::jsonb WHERE table_name = $1 AND row_id = $2`,
+			a.table, a.appID, nullJSON(rowToJSON(agreed)))
+		return err
+	}
 	if a.table == "memberlogin_members" && !p.samePassword(a.appID) {
-		// The person changed their password in one system. Keep the
-		// entry, so the forward sync keeps the app's copy of the old
-		// encrypted password out (see skipPushCols).
-		log.Printf("  %s %d stays protected: its password differs between the systems", a.table, a.appID)
-		return nil
+		// Keep the entry, so the forward sync keeps PHP's password out
+		// of the app's copy (see skipPushCols).
+		return keepBase()
 	}
 	// One statement: the entry (with its base_row) goes to the log in the
 	// same transaction that removes it, so --undo-run can always put it back.
@@ -1789,12 +1969,14 @@ func (p *pusher) clearChange(a pushAction, _ row) error {
 	}
 	if n, _ := res.RowsAffected(); n > 0 {
 		p.st(a.table).Cleared++
+		return nil
 	}
-	return nil
+	return keepBase()
 }
 
-// samePassword reports whether a member's encrypted password is
-// byte-for-byte the same in both databases.
+// samePassword reports whether the forward sync would leave the app's
+// encrypted password as it is (it re-encrypts rows that decrypt under
+// the MySQL salt and copies the rest unchanged).
 func (p *pusher) samePassword(id int64) bool {
 	var a, b []byte
 	if p.pg.QueryRow(`SELECT password FROM memberlogin_members WHERE id = $1`, id).Scan(&a) != nil {
@@ -1802,6 +1984,11 @@ func (p *pusher) samePassword(id int64) bool {
 	}
 	if p.my.QueryRow("SELECT password FROM memberlogin_members WHERE id = ?", id).Scan(&b) != nil {
 		return false
+	}
+	if len(b) > 0 {
+		if plain := aesDecrypt(b, mysqlSalt); plain != "" {
+			return aesDecrypt(a, pgSalt) == plain
+		}
 	}
 	return string(a) == string(b)
 }
@@ -1817,10 +2004,12 @@ func (p *pusher) doDelete(m *tableMeta, a pushAction) error {
 			p.conflict(a.table, a.appID, e.mysqlID, "deleted in the app but edited in PHP since — left for a person")
 			return nil
 		}
-		if err := p.logAction(a.table, "mysql", "delete", e.mysqlID, a.appID, myRow, nil, ""); err != nil {
+		logID, err := p.logEntry(a.table, "mysql", "delete", e.mysqlID, a.appID, myRow, nil, "")
+		if err != nil {
 			return err
 		}
-		if _, err := p.myExec(fmt.Sprintf("DELETE FROM `%s` WHERE id = ? LIMIT 1", a.table), e.mysqlID); err != nil {
+		if err := p.deleteMySQL(m, e.mysqlID, myRow); err != nil {
+			p.dropLog(logID)
 			return err
 		}
 		p.st(a.table).Deleted++
@@ -1838,10 +2027,22 @@ func (p *pusher) doDeleteLegacy(m *tableMeta, a pushAction) error {
 		return err
 	}
 	if myRow != nil {
-		if err := p.logAction(a.table, "mysql", "delete", a.mysqlID, 0, myRow, nil, "deleted in the app"); err != nil {
+		// Re-check against the base: PHP may have edited it since planning.
+		var baseText string
+		p.pg.QueryRow(`SELECT COALESCE(base_row::text, '') FROM app_changes WHERE table_name = $1 AND row_id = $2`, a.table, a.appID).Scan(&baseText)
+		if baseText == "" {
+			return errMoved
+		}
+		bm, _ := p.toMySQLSpace(a.table, baseFromJSON(m, baseText))
+		if len(p.diffCols(m, bm, myRow)) > 0 {
+			return errMoved
+		}
+		logID, err := p.logEntry(a.table, "mysql", "delete", a.mysqlID, 0, myRow, nil, "deleted in the app")
+		if err != nil {
 			return err
 		}
-		if _, err := p.myExec(fmt.Sprintf("DELETE FROM `%s` WHERE id = ? LIMIT 1", a.table), a.mysqlID); err != nil {
+		if err := p.deleteMySQL(m, a.mysqlID, myRow); err != nil {
+			p.dropLog(logID)
 			return err
 		}
 		p.st(a.table).Deleted++
@@ -1943,8 +2144,11 @@ func undoRun(my, pg *sql.DB, runID string) {
 	for _, e := range entries {
 		if e.side == "app_changes" {
 			if !dryRun {
-				if _, err := pg.Exec(`INSERT INTO app_changes SELECT * FROM jsonb_populate_record(NULL::app_changes, $1::jsonb)
-					ON CONFLICT (table_name, row_id) DO UPDATE SET base_row = COALESCE(app_changes.base_row, EXCLUDED.base_row)`, e.before); err != nil {
+				// Back without its base: the push then holds the row as a
+				// conflict until both sides are equal, instead of redoing the
+				// undone change the next night.
+				if _, err := pg.Exec(`INSERT INTO app_changes SELECT * FROM jsonb_populate_record(NULL::app_changes, $1::jsonb - 'base_row')
+					ON CONFLICT (table_name, row_id) DO UPDATE SET base_row = NULL`, e.before); err != nil {
 					log.Printf("  could not re-protect %s id %d: %v", e.table, e.rowID, err)
 					continue
 				}

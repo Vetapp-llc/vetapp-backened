@@ -128,7 +128,7 @@ run notices and moves on.
 **Safety.**
 - **Plan first.** The whole run is planned and printed before the first
   write. It is refused, writing nothing, if it would insert more than 300,
-  update more than 200 or delete more than 10 MySQL rows, or update more
+  update more than 200 or delete more than 30 MySQL rows, or update more
   than 1000 app rows (`--max-push-*` to raise them deliberately).
 - **Quiet hours.** MySQL is written only between 03:00 and 06:00 Tbilisi;
   outside it the push is skipped unless `--anytime` is given.
@@ -138,21 +138,36 @@ run notices and moves on.
   `vetapp_private.sync_runs`.
 - **Undo.** `go run ./cmd/sync --undo-run <run id> [--dry-run]` reverses a
   run, newest first. Rows someone changed after the run are left alone and
-  reported. Rows the app created that the run touched are held as conflicts
-  afterwards, so the next night doesn't quietly redo the undone change; an
-  undone insert is pushed again by the next run, so fix the cause (or pause
-  the job) first.
+  reported. Every row the run touched is held as a conflict afterwards
+  (legacy rows lose their base), so the next night doesn't quietly redo the
+  undone change; an undone insert is pushed again by the next run, so fix
+  the cause (or pause the job) first.
 - **Crash-safe inserts.** The legacy tables are MyISAM (no transactions).
   An insert is recorded as `pending`, with MySQL's highest id at that moment
   and the values, before it is written. The next run finds an interrupted
-  insert among the newer MySQL rows and adopts it; if it can't tell which
-  row it is, it stops and asks for a person. While anything is `pending` the
+  insert among the newer MySQL rows and adopts it; if no newer row exists
+  it inserts again; anything else (no exact match among newer rows, or
+  several) stops the push and asks for a person. While anything is `pending` the
   forward pass refuses to run (it could import the half-pushed row as a
   duplicate).
-- A run that stops part-way exits 1 without running the forward pass.
+- **Guarded writes.** A MySQL update or delete only lands if the row is
+  still byte-for-byte what the run read (one statement, so atomic even on
+  MyISAM); an app row is changed in a transaction holding the table's sync
+  lock, after re-checking it. A row that moved in between is skipped,
+  reported, and retried the next night.
+- **No guessing on duplicates.** A new app account whose email or personal
+  ID already exists in PHP is not copied (reported as a conflict). App rows
+  from before migration 016 still in MySQL's id range block the push until
+  `--relocate-app-rows` moves them.
+- A row MySQL refuses (value too long, …) is reported and skipped; the run
+  exits 1 so it shows on Railway, and the forward pass still runs.
+- A run that stops part-way for any other reason exits 1 without running
+  the forward pass.
 
-Rows edited in the app **before** migration 029 have no recorded base; for
-those the app's version wins, as it always did.
+Rows edited in the app **before** migration 029 have no recorded base, so
+nobody can tell which side changed a differing field: they are reported as
+conflicts (and stay protected) until the two rows are made equal by hand.
+Guessing "app wins" there could blank a field PHP filled in later.
 
 ## Nightly job
 

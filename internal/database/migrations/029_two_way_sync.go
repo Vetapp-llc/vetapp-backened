@@ -17,8 +17,9 @@ import (
 //     with that base decides, column by column, which side changed it —
 //     so a PHP edit to one field and an app edit to another both survive,
 //     and only a true clash on the same field is held back for review.
-//     The trigger keeps the FIRST base: later app edits of the same row
-//     don't move it, because MySQL still has the original.
+//     The trigger records the base only when the entry is created: later
+//     app edits of the same row don't move it, because MySQL still has
+//     the original. (The push itself moves it forward after a sync.)
 //
 //  2. sync_id_map: rows the app created (ids from AppIDBase) get a new
 //     MySQL id on insert. A MySQL AUTO_INCREMENT can never be moved back
@@ -55,8 +56,11 @@ func init() {
 						base := to_jsonb(OLD);
 					END IF;
 					INSERT INTO app_changes (table_name, row_id, op, base_row) VALUES (TG_TABLE_NAME, rid, lower(TG_OP), base)
-					ON CONFLICT (table_name, row_id) DO UPDATE SET op = EXCLUDED.op, changed_at = NOW(),
-						base_row = COALESCE(app_changes.base_row, EXCLUDED.base_row);
+					ON CONFLICT (table_name, row_id) DO UPDATE SET op = EXCLUDED.op, changed_at = NOW();
+					-- base_row is set only when the entry is created: later edits
+					-- start from a row the app already changed, which is not what
+					-- MySQL has. Entries from before this migration keep NULL
+					-- (the push treats them as conflicts, never guesses).
 					RETURN NULL;
 				END
 				$$ LANGUAGE plpgsql`, AppIDBase),
