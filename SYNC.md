@@ -171,16 +171,22 @@ Guessing "app wins" there could blank a field PHP filled in later.
 
 ## Nightly job
 
-A separate Railway service in the backend's project runs
-`./sync --two-way` with cron `0 0 * * *` (00:00 UTC = 04:00 Tbilisi;
-Georgia has no daylight saving). It builds `./cmd/sync` from this repo
-(`railway.sync.json`) and needs `SYNC_MYSQL_DSN` and `SYNC_PG_DSN`. The
-sync only ever uses `SET LOCAL` (scoped to its own transaction), which is
-safe through Supabase's transaction pooler. Never add a plain session `SET`
-to this tool: through the pooler it leaks onto the app's connections (that
-took login down on 2026-12-06; see `scripts/check-login-health.sh`). A
-failed or refused run shows as a failed cron run on Railway; its log has
-the plan and the conflicts.
+Railway service **`vetapp-sync`** (project thorough-art) runs
+`./sync --two-way` with cron `0 0 * * *` — 00:00 UTC = 04:00 Tbilisi
+(Georgia has no daylight saving), inside the 03:00–06:00 write window.
+It has `SYNC_MYSQL_DSN` and `SYNC_PG_DSN` set, and is **not** connected
+to GitHub: deploy a change with `scripts/deploy-sync.sh` (tests, then
+uploads only `go.mod`, `go.sum` and `cmd/sync`). The repo's `railway.json`
+is the API's; build, start and cron settings live on the service.
+
+A failed or refused run (or one that skipped a row MySQL refused) exits 1
+and shows as a failed cron run; its log has the plan and the conflicts.
+Runs are also recorded in `vetapp_private.sync_runs`.
+
+The sync only ever uses `SET LOCAL` (scoped to its own transaction), which
+is safe through Supabase's transaction pooler. Never add a plain session
+`SET` to this tool: through the pooler it leaks onto the app's connections
+(that took login down on 2026-12-06; see `scripts/check-login-health.sh`).
 
 ## What the tool handles
 
