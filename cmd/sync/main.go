@@ -127,6 +127,14 @@ func main() {
 	dryRun = *dr
 	if *twoWay {
 		*push, *update = true, true
+		// The nightly job does nothing outside the night window (a
+		// redeploy or a manual "run now" during clinic hours must not
+		// start a full refresh). --anytime overrides.
+		if now := time.Now().In(tbilisi); !dryRun && !*anytime && (now.Hour() < quietStartHour || now.Hour() >= quietEndHour) {
+			log.Printf("--two-way: it is %s in Tbilisi, outside %02d:00–%02d:00 — nothing to do (pass --anytime to force).",
+				now.Format("15:04"), quietStartHour, quietEndHour)
+			return
+		}
 	}
 	if *fullSync && (*push || *undo != "") {
 		log.Fatal("--full cannot be combined with --push / --undo-run")

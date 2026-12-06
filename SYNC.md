@@ -174,6 +174,8 @@ Guessing "app wins" there could blank a field PHP filled in later.
 Railway service **`vetapp-sync`** (project thorough-art) runs
 `./sync --two-way` with cron `0 0 * * *` — 00:00 UTC = 04:00 Tbilisi
 (Georgia has no daylight saving), inside the 03:00–06:00 write window.
+Started outside that window (a redeploy, "run now"), `--two-way` does
+nothing and exits 0; `--anytime` forces a run.
 It has `SYNC_MYSQL_DSN` and `SYNC_PG_DSN` set, and is **not** connected
 to GitHub: deploy a change with `scripts/deploy-sync.sh` (tests, then
 uploads only `go.mod`, `go.sum` and `cmd/sync`). The repo's `railway.json`
