@@ -850,8 +850,11 @@ const (
 func runPush(my, pg *sql.DB, anytime bool) pushResult {
 	log.Println("\n=== Push: new app → MySQL ===")
 	if !syncMapExists(pg) {
-		log.Println("  vetapp_private.sync_id_map does not exist — deploy the backend (migration 029) first. Push skipped.")
-		return pushSkipped
+		if !dryRun {
+			log.Println("  vetapp_private.sync_id_map does not exist — deploy the backend (migration 029) first. Push skipped.")
+			return pushSkipped
+		}
+		log.Println("  (migration 029 not deployed yet: planning as if nothing had been pushed before)")
 	}
 	haveAppChanges = true // migration 029 implies 016/017: take the table locks in execAsSync
 	now := time.Now().In(tbilisi)
