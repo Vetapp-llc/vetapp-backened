@@ -4,6 +4,7 @@ import (
 	"errors"
 	"net/http"
 	"strconv"
+	"strings"
 	"time"
 
 	"vetapp-backend/internal/models"
@@ -13,8 +14,9 @@ import (
 	"gorm.io/gorm/clause"
 )
 
-// Free trial: three months of the digital passport, once per pet, for a
-// pet that has never been paid for and isn't active right now.
+// Free trial: three months of the digital passport, once per owner, on
+// one pet of their choice. That pet must never have been paid for or had
+// a trial, and must not be active right now.
 
 // trialMonths is the length of the free trial, in calendar months.
 const trialMonths = 3
@@ -52,18 +54,19 @@ type StartTrialResponse struct {
 
 var errTrialUnavailable = errors.New("trial unavailable")
 
-// trialAvailable reports whether the pet may still start its free trial:
-// no trial used yet, no successful payment ever, not active now.
-func trialAvailable(db *gorm.DB, pet models.Pet) bool {
+// trialAvailable reports whether the owner may start the free trial on
+// this pet: the owner hasn't used theirs on any pet, the pet never had a
+// trial or a successful payment, and it isn't active now.
+func trialAvailable(db *gorm.DB, pet models.Pet, personalID string) bool {
 	if subscriptionStatus(pet) == "active" {
 		return false
 	}
 	petID := strconv.Itoa(int(pet.ID))
 	var n int64
 	db.Raw(`SELECT
-		(SELECT COUNT(*) FROM pet_trials WHERE pet_id = ?) +
+		(SELECT COUNT(*) FROM pet_trials WHERE pet_id = ? OR TRIM(owner_personal_id) = ?) +
 		(SELECT COUNT(*) FROM payments_ipay WHERE TRIM(pet_id::text) = ? AND status = 'success')`,
-		pet.ID, petID).Scan(&n)
+		pet.ID, strings.TrimSpace(personalID), petID).Scan(&n)
 	return n == 0
 }
 
@@ -87,12 +90,17 @@ func (h *OwnerPortalHandler) StartTrial(w http.ResponseWriter, r *http.Request) 
 
 	expiry := trialExpiry(time.Now()).Format("2006-01-02")
 	err = h.db.Transaction(func(tx *gorm.DB) error {
-		// Lock the pet so two taps can't both pass the check.
+		// Lock the owner and the pet so two taps (or two pets at once)
+		// can't both pass the check.
+		if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('pet-trial|' || ?))`,
+			strings.TrimSpace(personalID)).Error; err != nil {
+			return err
+		}
 		var locked models.Pet
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&locked, pet.ID).Error; err != nil {
 			return err
 		}
-		if !trialAvailable(tx, locked) {
+		if !trialAvailable(tx, locked, personalID) {
 			return errTrialUnavailable
 		}
 		res := tx.Exec(`INSERT INTO pet_trials (pet_id, owner_personal_id, expires_on)

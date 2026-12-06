@@ -6039,7 +6039,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "trialAvailable": {
-                    "description": "TrialAvailable: the pet can still start its free trial (see\nStartTrial). TrialMonths is its length; TrialDays is the same\nlength in days for a trial started today.",
+                    "description": "TrialAvailable: the owner can start their one free trial on this\npet (see StartTrial). TrialMonths is its length; TrialDays is the same\nlength in days for a trial started today.",
                     "type": "boolean"
                 },
                 "trialDays": {

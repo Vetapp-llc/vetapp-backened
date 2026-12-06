@@ -252,11 +252,18 @@ func TestOwnerFreeTextSpecies(t *testing.T) {
 	}
 }
 
-func TestOwnerFreeTrialOncePerPet(t *testing.T) {
+func TestOwnerFreeTrialOncePerOwner(t *testing.T) {
 	reset(t)
-	// A fresh, never-paid pet.
-	must(t, db.Model(&models.Pet{}).Where("id = ?", petA).Updates(map[string]interface{}{"status": 3, "birth2": ""}).Error)
+	// Two fresh, never-paid pets of the same owner.
+	must(t, db.Model(&models.Pet{}).Where("id IN ?", []uint{petA, petB}).Updates(map[string]interface{}{"status": 3, "birth2": ""}).Error)
 	path := fmt.Sprintf("/api/owner/pets/%d", petA)
+	pathB := fmt.Sprintf("/api/owner/pets/%d", petB)
+
+	// A pet that was ever paid for gets no trial.
+	must(t, db.Exec(`INSERT INTO payments_ipay (pet_id, price, status, provider, order_id)
+		VALUES (?, '10', 'success', 'bog', 'trial-test-1')`, fmt.Sprint(petB)).Error)
+	expect(t, call(t, owner, "POST", pathB+"/trial", nil), http.StatusConflict)
+	must(t, db.Exec(`DELETE FROM payments_ipay WHERE order_id = 'trial-test-1'`).Error)
 
 	var detail struct {
 		TrialAvailable     bool   `json:"trialAvailable"`
@@ -290,16 +297,23 @@ func TestOwnerFreeTrialOncePerPet(t *testing.T) {
 	if detail.TrialAvailable || detail.SubscriptionStatus != "active" {
 		t.Fatalf("after trial: %+v", detail)
 	}
-	// Second trial refused, even after the month runs out.
+	// Second trial refused, even after it runs out.
 	must(t, db.Model(&models.Pet{}).Where("id = ?", petA).Update("birth2", "2020-01-01").Error)
 	r = call(t, owner, "POST", path+"/trial", nil)
 	expect(t, r, http.StatusConflict)
 
-	// A pet that was ever paid for gets no trial; another owner's pet is 404.
-	must(t, db.Model(&models.Pet{}).Where("id = ?", petB).Updates(map[string]interface{}{"status": 3, "birth2": ""}).Error)
-	must(t, db.Exec(`INSERT INTO payments_ipay (pet_id, price, status, provider, order_id)
-		VALUES (?, '10', 'success', 'bog', 'trial-test-1')`, fmt.Sprint(petB)).Error)
-	expect(t, call(t, owner, "POST", fmt.Sprintf("/api/owner/pets/%d/trial", petB), nil), http.StatusConflict)
+	// The owner's other pet gets no trial either: one per owner.
+	r = call(t, owner, "GET", pathB, nil)
+	r.json(t, &detail)
+	if detail.TrialAvailable {
+		t.Fatalf("second pet offered a trial: %+v", detail)
+	}
+	expect(t, call(t, owner, "POST", pathB+"/trial", nil), http.StatusConflict)
+
+	// Another owner can't touch this pet, but gets their own trial.
 	addOwner2(t)
 	expect(t, call(t, owner2, "POST", path+"/trial", nil), http.StatusNotFound)
+	const petO2 uint = 90009
+	must(t, db.Create(&models.Pet{ID: petO2, UUID: owner2ID, Name: "ბობი", Pet: "ძაღლი", Vet: clinicA, Status: 3}).Error)
+	expect(t, call(t, owner2, "POST", fmt.Sprintf("/api/owner/pets/%d/trial", petO2), nil), http.StatusOK)
 }
