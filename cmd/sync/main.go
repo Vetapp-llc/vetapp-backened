@@ -38,6 +38,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/aes"
 	"database/sql"
 	"flag"
@@ -51,7 +52,7 @@ import (
 
 	"github.com/joho/godotenv"
 
-	_ "github.com/go-sql-driver/mysql"
+	"github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 )
 
@@ -112,9 +113,32 @@ func main() {
 		relocate   = flag.Bool("relocate-app-rows", false, "Move rows the app created before migration 016 (ids above MySQL's highest, below 1,000,000,000) into the app id range, fixing references")
 		discardApp = flag.Bool("discard-app-data", false, "With --full: allow erasing rows created, edited or deleted in the new app")
 		update     = flag.Bool("update", false, "Also refresh rows that already exist in Supabase but were EDITED in MySQL (upsert). Without this, only brand-new ids are copied and upstream edits are silently lost.")
+		push       = flag.Bool("push", false, "First write the new app's creations, edits and deletes back to MySQL (see push.go), then sync as usual")
+		twoWay     = flag.Bool("two-way", false, "The nightly job: --push, then --update")
+		pushOnly   = flag.Bool("push-only", false, "With --push: stop after the push (no MySQL → Supabase pass)")
+		anytime    = flag.Bool("anytime", false, "With --push: allow MySQL writes outside 03:00–06:00 Tbilisi")
+		undo       = flag.String("undo-run", "", "Reverse the MySQL/app writes of one push run (run id from the push log); combine with --dry-run to preview")
 	)
+	flag.IntVar(&maxPushInserts, "max-push-inserts", maxPushInserts, "Refuse a push that would insert more MySQL rows than this")
+	flag.IntVar(&maxPushUpdates, "max-push-updates", maxPushUpdates, "Refuse a push that would update more MySQL rows than this")
+	flag.IntVar(&maxPushDeletes, "max-push-deletes", maxPushDeletes, "Refuse a push that would delete more MySQL rows than this")
+	flag.IntVar(&maxPullUpdates, "max-pull-updates", maxPullUpdates, "Refuse a push that would update more app rows from MySQL than this")
 	flag.Parse()
 	dryRun = *dr
+	if *twoWay {
+		*push, *update = true, true
+		// The nightly job does nothing outside the night window (a
+		// redeploy or a manual "run now" during clinic hours must not
+		// start a full refresh). --anytime overrides.
+		if now := time.Now().In(tbilisi); !dryRun && !*anytime && (now.Hour() < quietStartHour || now.Hour() >= quietEndHour) {
+			log.Printf("--two-way: it is %s in Tbilisi, outside %02d:00–%02d:00 — nothing to do (pass --anytime to force).",
+				now.Format("15:04"), quietStartHour, quietEndHour)
+			return
+		}
+	}
+	if *fullSync && (*push || *undo != "") {
+		log.Fatal("--full cannot be combined with --push / --undo-run")
+	}
 
 	// Pick up vetapp-backend/.env when run from the repo, so the tool
 	// works locally without exporting anything by hand.
@@ -146,7 +170,15 @@ func main() {
 		log.Println("=== MySQL → Supabase Incremental Sync ===")
 	}
 
-	my, err := sql.Open("mysql", mysqlDSN)
+	// clientFoundRows: an UPDATE reports rows MATCHED, not rows changed, so
+	// the push's guarded writes (push.go myGuard) can tell "row moved" from
+	// "same value".
+	myCfg, err := mysql.ParseDSN(mysqlDSN)
+	if err != nil {
+		log.Fatalf("SYNC_MYSQL_DSN: %v", err)
+	}
+	myCfg.ClientFoundRows = true
+	my, err := sql.Open("mysql", myCfg.FormatDSN())
 	if err != nil {
 		log.Fatalf("MySQL connect: %v", err)
 	}
@@ -160,6 +192,47 @@ func main() {
 	defer pg.Close()
 	log.Println("Connected to Supabase")
 
+	// One sync at a time (a slow night run must not overlap the next, or
+	// a manual run). The lock lives as long as this MySQL connection.
+	if !dryRun {
+		lockConn, err := my.Conn(context.Background())
+		if err != nil {
+			log.Fatalf("MySQL connect: %v", err)
+		}
+		defer lockConn.Close()
+		var got sql.NullInt64
+		if err := lockConn.QueryRowContext(context.Background(), `SELECT GET_LOCK('vetapp-sync', 0)`).Scan(&got); err != nil || got.Int64 != 1 {
+			log.Fatal("another sync is running (MySQL lock 'vetapp-sync' is held) — try again later")
+		}
+		// Keep the lock's connection busy: an idle one can be dropped by
+		// the server's wait_timeout, silently releasing the lock.
+		go func() {
+			for range time.Tick(time.Minute) {
+				if err := lockConn.PingContext(context.Background()); err != nil {
+					log.Fatalf("lost the MySQL connection holding the sync lock: %v — stopping", err)
+				}
+			}
+		}()
+	}
+
+	if *undo != "" {
+		undoRun(my, pg, *undo)
+		return
+	}
+	exitCode := 0
+	if *push {
+		switch runPush(my, pg, *anytime) {
+		case pushFailed:
+			log.Println("\nPush stopped part-way — not running the MySQL → Supabase pass. Fix the error above and run again.")
+			os.Exit(1)
+		case pushRefused:
+			exitCode = 1 // nothing written; the forward pass is still safe
+		}
+		if *pushOnly {
+			os.Exit(exitCode)
+		}
+	}
+
 	// Get all MySQL tables
 	tables := getMySQLTables(my)
 	log.Printf("Found %d MySQL tables", len(tables))
@@ -170,6 +243,7 @@ func main() {
 	preflight := buildPreflight(my, pg, tables)
 	printPreflight(preflight, *fullSync)
 	loadProtected(pg)
+	loadMirrors(pg)
 	earlyRows := handleEarlyAppRows(my, pg, *relocate)
 
 	if *fullSync && !dryRun {
@@ -240,6 +314,9 @@ func main() {
 	}
 
 	log.Println("\n=== Sync complete ===")
+	if exitCode != 0 {
+		os.Exit(exitCode)
+	}
 }
 
 // resyncSequences fast-forwards every sequence in the public schema
@@ -669,15 +746,20 @@ func asInt64(v interface{}) (int64, bool) {
 // dropProtected removes rows the app owns from a batch.
 func dropProtected(table string, cols []string, batch [][]interface{}) [][]interface{} {
 	prot := protected[table]
+	mir := mirrors[table]
 	idx := idIndex(cols)
-	if len(prot) == 0 || idx < 0 {
+	if (len(prot) == 0 && len(mir) == 0) || idx < 0 {
 		return batch
 	}
 	out := batch[:0]
 	for _, row := range batch {
-		if id, ok := asInt64(row[idx]); ok && prot[id] {
+		id, ok := asInt64(row[idx])
+		if ok && prot[id] {
 			keptRows[table]++
 			continue
+		}
+		if _, mirror := mir[id]; ok && mirror {
+			continue // copy of an app row (pushed to MySQL); see push.go
 		}
 		out = append(out, row)
 	}
@@ -733,6 +815,7 @@ func insertBatch(pg *sql.DB, table string, cols []string, batch [][]interface{})
 	if len(batch) == 0 {
 		return 0, 0
 	}
+	translateForward(table, cols, batch)
 	if dryRun {
 		return len(batch), 0
 	}
@@ -1018,6 +1101,9 @@ func findMissingIDs(my, pg *sql.DB, table string) []int {
 
 	var missing []int
 	for _, id := range myIDs {
+		if _, mirror := mirrors[table][int64(id)]; mirror {
+			continue // a copy of an app row; the app has the original
+		}
 		if !pgSet[id] {
 			missing = append(missing, id)
 		}
