@@ -259,9 +259,16 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "date2 must be YYYY-MM-DD"})
 		return
 	}
+	// A clinic procedure needs a price (0 for a free one, entered on
+	// purpose). The portal used to send an empty field as "0", so clinics
+	// without a price list recorded paid visits at 0 ₾ without noticing.
+	if strings.TrimSpace(req.Price) == "" {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "price is required (0 if the procedure is free)"})
+		return
+	}
 	// Revenue reports sum this column; free text ("40 ლარი") would make
 	// them skip the row.
-	if req.Price != "" && !isMoney(req.Price) {
+	if !isMoney(req.Price) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "price must be a number, e.g. 40 or 12.50"})
 		return
 	}

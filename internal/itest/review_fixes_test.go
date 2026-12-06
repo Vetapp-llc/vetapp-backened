@@ -133,7 +133,7 @@ func TestIdempotentProcedureAndPayment(t *testing.T) {
 		t.Fatalf("retry charged twice: %d vs %d", p1.ID, p2.ID)
 	}
 	// Same key on a different route is refused.
-	expect(t, post("/api/procedures", "pay-1", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108}), http.StatusConflict)
+	expect(t, post("/api/procedures", "pay-1", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petA), "tp": 108}), http.StatusConflict)
 }
 
 // Codex review #7: a paid record's price stays put.
@@ -219,12 +219,12 @@ func TestIdempotencyMismatchAndDeletedReplay(t *testing.T) {
 	expect(t, pay("18"), http.StatusConflict)
 
 	// Replay after the record was deleted: an honest conflict, not a fake 201.
-	r = post("/api/procedures", "k2", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108})
+	r = post("/api/procedures", "k2", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petA), "tp": 108})
 	expect(t, r, http.StatusCreated)
 	var p2 models.Procedure
 	r.json(t, &p2)
 	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/procedures/%d", p2.ID), nil), http.StatusOK)
-	expect(t, post("/api/procedures", "k2", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108}), http.StatusConflict)
+	expect(t, post("/api/procedures", "k2", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petA), "tp": 108}), http.StatusConflict)
 }
 
 // Re-review #7: on a paid record, other fields stay editable when the

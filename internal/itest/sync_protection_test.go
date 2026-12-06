@@ -33,7 +33,7 @@ func TestAppChangesAreLoggedForTheSync(t *testing.T) {
 	expect(t, call(t, vetA, "PUT", fmt.Sprintf("/api/procedures/%d", legacy.ID), map[string]string{"coment": "edited in app"}), http.StatusOK)
 	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/procedures/%d", unpaid.ID), nil), http.StatusOK)
 
-	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108})
+	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petA), "tp": 108})
 	expect(t, r, http.StatusCreated)
 	var created models.Procedure
 	r.json(t, &created)

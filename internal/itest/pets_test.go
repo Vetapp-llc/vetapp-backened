@@ -50,7 +50,7 @@ func TestPetAccessFollowsTreatment(t *testing.T) {
 	// Clinic B's record for the pet exists; after clinic A treats it,
 	// A can open it but sees only its own records.
 	insertProc(t, models.Procedure{UUID: fmt.Sprint(petB), TP: 1, SK: clinicB, Phone: "1", Date: "2026-01-01"})
-	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petB), "tp": 108, "owner": ownerID}), http.StatusCreated)
+	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"price": "10", "uuid": fmt.Sprint(petB), "tp": 108, "owner": ownerID}), http.StatusCreated)
 
 	r := call(t, vetA, "GET", path, nil)
 	expect(t, r, http.StatusOK)
