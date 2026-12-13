@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"errors"
 	"math"
 	"net/http"
 	"strconv"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // PetHandler handles pet CRUD endpoints.
@@ -55,6 +57,13 @@ type PetDetail struct {
 	OwnerEmail      string          `json:"ownerEmail" validate:"required"`
 	OwnerPersonalId string          `json:"ownerPersonalId" validate:"required"`
 	MedicalRecords  []MedicalRecord `json:"medicalRecords" validate:"required"`
+	// Card fields from vetapp_private (migration 035). Weight in kg as a
+	// decimal string, "" when not recorded. Notes are the caller's
+	// clinic's own.
+	Weight string  `json:"weight"`
+	Died   bool    `json:"died"`
+	DiedOn *string `json:"diedOn"`
+	Notes  string  `json:"notes"`
 }
 
 type MedicalRecord struct {
@@ -258,6 +267,12 @@ func (h *PetHandler) Get(w http.ResponseWriter, r *http.Request) {
 	if pet.CastDate != "" {
 		detail.CastDate = &pet.CastDate
 	}
+	profile := loadPetProfile(h.db, pet.ID)
+	detail.Weight, detail.Died = profile.Weight, profile.Died
+	if profile.DiedOn != "" {
+		detail.DiedOn = &profile.DiedOn
+	}
+	detail.Notes = loadClinicPetNotes(h.db, middleware.GetClaims(r).Zip, pet.ID)
 
 	writeJSON(w, http.StatusOK, detail)
 }
@@ -373,6 +388,12 @@ type UpdatePetRequest struct {
 	FirstName *string `json:"first_name"`
 	Phone     *string `json:"phone"`
 	Email     *string `json:"email"`
+	// Card fields (migration 035). Weight "" clears it; Died false
+	// clears the date of death; Notes are the caller's clinic's.
+	Weight *string `json:"weight"`
+	Died   *bool   `json:"died"`
+	DiedOn *string `json:"diedOn"`
+	Notes  *string `json:"notes"`
 }
 
 // Update edits a pet the caller's clinic may open.
@@ -391,12 +412,8 @@ type UpdatePetRequest struct {
 func (h *PetHandler) Update(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	log := middleware.RequestLogger(r)
+	claims := middleware.GetClaims(r)
 	if !canAccessPet(h.db, r, id) {
-		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
-		return
-	}
-	var pet models.Pet
-	if err := h.db.Where("id = ?", id).First(&pet).Error; err != nil {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
@@ -406,62 +423,132 @@ func (h *PetHandler) Update(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
 	}
-	set := func(dst *string, v *string) {
-		if v != nil {
-			*dst = strings.TrimSpace(*v)
+	var notes string
+	if req.Notes != nil {
+		if claims.Zip == "" {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "notes belong to a clinic account"})
+			return
 		}
-	}
-	oldSpecies, oldBreed := strings.TrimSpace(pet.Pet), strings.TrimSpace(pet.Variety)
-	set(&pet.Name, req.Name)
-	set(&pet.Pet, req.Pet)
-	set(&pet.Sex, req.Sex)
-	set(&pet.Variety, req.Variety)
-	set(&pet.Color, req.Color)
-	set(&pet.Date, req.Date)
-	set(&pet.Chip, req.Chip)
-	set(&pet.ChipDate, req.ChipDate)
-	set(&pet.Cast, req.Cast)
-	set(&pet.CastDate, req.CastDate)
-	// Older clients echo the owner fields. Accept unchanged values but
-	// reserve changes to ownership and contact data for the owner flow.
-	for _, field := range []struct {
-		requested *string
-		current   string
-	}{
-		{req.UUID, pet.UUID},
-		{req.FirstName, pet.FirstName},
-		{req.Phone, pet.Phone},
-		{req.Email, pet.Email},
-	} {
-		if field.requested != nil && strings.TrimSpace(*field.requested) != strings.TrimSpace(field.current) {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "owner details cannot be changed from the pet editor"})
+		var err error
+		if notes, err = cleanNotes(*req.Notes); err != nil {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 			return
 		}
 	}
-	pet.Pet, pet.Sex = normalizeSpecies(pet.Pet), normalizeSex(pet.Sex)
 
+	// Everything that reads stored values runs under a lock on the pet
+	// row, so two edits of different fields (weight here, death there)
+	// cannot overwrite each other with what they read before.
+	var pet models.Pet
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("id = ?", id).First(&pet).Error; err != nil {
+			return err
+		}
+		set := func(dst *string, v *string) {
+			if v != nil {
+				*dst = strings.TrimSpace(*v)
+			}
+		}
+		oldSpecies, oldBreed, oldBirth := strings.TrimSpace(pet.Pet), strings.TrimSpace(pet.Variety), pet.Date
+		set(&pet.Name, req.Name)
+		set(&pet.Pet, req.Pet)
+		set(&pet.Sex, req.Sex)
+		set(&pet.Variety, req.Variety)
+		set(&pet.Color, req.Color)
+		set(&pet.Date, req.Date)
+		set(&pet.Chip, req.Chip)
+		set(&pet.ChipDate, req.ChipDate)
+		set(&pet.Cast, req.Cast)
+		set(&pet.CastDate, req.CastDate)
+		// Older clients echo the owner fields. Accept unchanged values but
+		// reserve changes to ownership and contact data for the owner flow.
+		for _, field := range []struct {
+			requested *string
+			current   string
+		}{
+			{req.UUID, pet.UUID},
+			{req.FirstName, pet.FirstName},
+			{req.Phone, pet.Phone},
+			{req.Email, pet.Email},
+		} {
+			if field.requested != nil && strings.TrimSpace(*field.requested) != strings.TrimSpace(field.current) {
+				return badRequest("owner details cannot be changed from the pet editor")
+			}
+		}
+		pet.Pet, pet.Sex = normalizeSpecies(pet.Pet), normalizeSex(pet.Sex)
+
+		if pet.Name == "" {
+			return badRequest("name is required")
+		}
+		for _, v := range []string{pet.Name, pet.Pet, pet.Sex, pet.Variety, pet.Color, pet.Chip, pet.Cast} {
+			if strings.ContainsRune(v, 0) {
+				return badRequest("text contains an invalid character")
+			}
+		}
+		for _, d := range []string{pet.Date, pet.ChipDate, pet.CastDate} {
+			if d != "" && !isISODate(d) {
+				return badRequest("dates must be YYYY-MM-DD")
+			}
+		}
+		// Validate the breed only when it or the species changes: legacy rows
+		// hold free-text breeds ("ხ", "მეტისი") and the form resends every
+		// field, so checking unchanged values made those pets uneditable.
+		changed := normalizeSpecies(oldSpecies) != pet.Pet || oldBreed != strings.TrimSpace(pet.Variety)
+		if changed && !data.IsValidBreed(pet.Pet, pet.Variety) {
+			return badRequest("invalid breed for this species")
+		}
+
+		// Card fields kept outside the pets table.
+		profileChanged := req.Weight != nil || req.Died != nil || req.DiedOn != nil
+		profile := loadPetProfile(tx, pet.ID)
+		if req.Weight != nil {
+			wkg, err := parseWeight(*req.Weight)
+			if err != nil {
+				return badRequest(err.Error())
+			}
+			profile.Weight = wkg
+		}
+		if req.Died != nil {
+			profile.Died = *req.Died
+		}
+		if req.DiedOn != nil {
+			profile.DiedOn = strings.TrimSpace(*req.DiedOn)
+		}
+		if !profile.Died {
+			profile.DiedOn = ""
+		}
+		if profileChanged && !validDeathDate(profile.DiedOn) {
+			return badRequest("date of death must be YYYY-MM-DD and not in the future")
+		}
+		// Checked whenever either date changes, so neither order of edits
+		// can leave a pet that died before it was born.
+		if (profileChanged || pet.Date != oldBirth) && profile.DiedOn != "" && pet.Date != "" && profile.DiedOn < pet.Date {
+			return badRequest("date of death is before the birth date")
+		}
+
+		if err := tx.Model(&pet).Select("name", "pet", "sex", "variety", "color", "date", "chip", "chipd",
+			"cast", "castdate").Updates(&pet).Error; err != nil {
+			return err
+		}
+		if profileChanged {
+			if err := savePetProfile(tx, pet.ID, profile, claims.UserID); err != nil {
+				return err
+			}
+		}
+		if req.Notes != nil {
+			return saveClinicPetNotes(tx, claims.Zip, pet.ID, notes, claims.UserID)
+		}
+		return nil
+	})
+	var bad badRequestError
 	switch {
-	case pet.Name == "":
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "name is required"})
+	case errors.As(err, &bad):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: bad.msg})
 		return
-	}
-	for _, d := range []string{pet.Date, pet.ChipDate, pet.CastDate} {
-		if d != "" && !isISODate(d) {
-			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "dates must be YYYY-MM-DD"})
-			return
-		}
-	}
-	// Validate the breed only when it or the species changes: legacy rows
-	// hold free-text breeds ("ხ", "მეტისი") and the form resends every
-	// field, so checking unchanged values made those pets uneditable.
-	changed := normalizeSpecies(oldSpecies) != pet.Pet || oldBreed != strings.TrimSpace(pet.Variety)
-	if changed && !data.IsValidBreed(pet.Pet, pet.Variety) {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid breed for this species"})
+	case errors.Is(err, gorm.ErrRecordNotFound):
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
-	}
-
-	if err := h.db.Model(&pet).Select("name", "pet", "sex", "variety", "color", "date", "chip", "chipd",
-		"cast", "castdate").Updates(&pet).Error; err != nil {
+	case err != nil:
 		log.Error("pet_update_failed", "pet_id", id, "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update pet"})
 		return

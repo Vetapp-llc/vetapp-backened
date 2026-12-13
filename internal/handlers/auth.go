@@ -296,6 +296,8 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	// Update last login
 	now := time.Now()
 	h.db.Model(&user).Update("last_login", now)
+	// Signing in with the password unlocks a PIN locked by wrong guesses.
+	resetPinFailures(h.db, user.ID)
 
 	log.Info("login_success", "user_id", user.ID, "clinic", user.Zip)
 
@@ -624,6 +626,23 @@ func (h *AuthHandler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 		if phone == "" {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "invalid phone number", Code: codeInvalidPhone})
 			return
+		}
+		// A clinic owner's or admin's phone receives admin-mode codes:
+		// changing it from an open session needs admin mode, so a
+		// colleague at the same computer cannot redirect the codes.
+		if phone != normalizePhone(user.Phone) && claims.GroupID == models.RoleVet {
+			role, err := clinicRole(h.db.WithContext(r.Context()), user.ID, claims.Zip)
+			if err != nil {
+				writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "try again later"})
+				return
+			}
+			if role != "" {
+				until, err := unlockedUntil(h.db.WithContext(r.Context()), claims.SessionID, claims.UserID)
+				if err != nil || until == nil {
+					writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "admin mode required to change this phone", Code: codeAdminModeRequired})
+					return
+				}
+			}
 		}
 		updates["phone"] = phone
 	}

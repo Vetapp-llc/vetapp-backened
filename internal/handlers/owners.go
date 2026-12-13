@@ -7,7 +7,6 @@ import (
 	"strings"
 
 	"vetapp-backend/internal/middleware"
-	"vetapp-backend/internal/models"
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
@@ -31,11 +30,33 @@ type OwnerItem struct {
 	Phone      string `json:"phone" validate:"required"`
 	Email      string `json:"email" validate:"required"`
 	PetCount   int    `json:"petCount" validate:"required"`
+	// PetNames lists the owner's pets, newest first, in list and search
+	// results so a clinic can recognise the owner by the animal's name.
+	PetNames []string `json:"petNames,omitempty"`
+}
+
+// petNameSep separates names inside the string_agg below; a control
+// character no pet name contains.
+const petNameSep = "\x1f"
+
+func splitPetNames(s string) []string {
+	if s == "" {
+		return nil
+	}
+	return strings.Split(s, petNameSep)
 }
 
 type OwnerWithPets struct {
 	OwnerItem
 	Pets []PetListItem `json:"pets" validate:"required"`
+	// HasAccount: the owner signed up in the app, so their name and
+	// contacts are theirs to change, not the clinic's.
+	HasAccount bool `json:"hasAccount"`
+	// The caller's clinic's own card fields and visit summary.
+	Address  string        `json:"address"`
+	Discount int           `json:"discount"`
+	Notes    string        `json:"notes"`
+	Summary  *OwnerSummary `json:"summary,omitempty"`
 }
 
 // List returns owners grouped from the pets table.
@@ -108,7 +129,8 @@ func (h *OwnerHandler) List(w http.ResponseWriter, r *http.Request) {
 		Name       string
 		Phone      string
 		Email      string
-		PetCount   int `gorm:"column:pet_count"`
+		PetCount   int    `gorm:"column:pet_count"`
+		PetNames   string `gorm:"column:pet_names"`
 	}
 	var rows []ownerRow
 	h.db.Raw(
@@ -117,7 +139,8 @@ func (h *OwnerHandler) List(w http.ResponseWriter, r *http.Request) {
 			MAX(first_name) AS name,
 			MAX(phone) AS phone,
 			MAX(email) AS email,
-			COUNT(*)::int AS pet_count
+			COUNT(*)::int AS pet_count,
+			COALESCE(string_agg(NULLIF(TRIM(name), ''), chr(31) ORDER BY id DESC), '') AS pet_names
 		FROM pets
 		WHERE `+scope+` `+searchCond+`
 		GROUP BY uuid
@@ -134,6 +157,7 @@ func (h *OwnerHandler) List(w http.ResponseWriter, r *http.Request) {
 			Phone:      r.Phone,
 			Email:      r.Email,
 			PetCount:   r.PetCount,
+			PetNames:   splitPetNames(r.PetNames),
 		}
 	}
 
@@ -156,59 +180,14 @@ func (h *OwnerHandler) List(w http.ResponseWriter, r *http.Request) {
 // @Failure 404 {object} ErrorResponse
 // @Router /owners/{personalId} [get]
 func (h *OwnerHandler) Get(w http.ResponseWriter, r *http.Request) {
-	personalID := chi.URLParam(r, "personalId")
-	personalID = strings.TrimSpace(personalID)
-
-	// Strip leading zeros for uuid numeric comparison (bigint strips them on storage)
-	trimmedID := strings.TrimLeft(personalID, "0")
-	if trimmedID == "" {
-		trimmedID = "0"
-	}
-
-	// Exact personal-ID lookup across every clinic, as vet/search2.php did:
-	// a pet registered elsewhere must be found when it walks in. Exact
-	// match only, so this cannot enumerate other clinics' owners.
-	// TRIM matches the expression index and legacy IDs with stray spaces.
-	var pets []models.Pet
-	if err := h.db.Where("TRIM(uuid) IN ?", []string{personalID, trimmedID}).
-		Order("id DESC").Limit(200).Find(&pets).Error; err != nil || len(pets) == 0 {
-		log := middleware.RequestLogger(r)
-		log.Warn("owner_not_found")
+	personalID := strings.TrimSpace(chi.URLParam(r, "personalId"))
+	pets := ownerPets(h.db, personalID)
+	if len(pets) == 0 {
+		middleware.RequestLogger(r).Warn("owner_not_found")
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "owner not found"})
 		return
 	}
-
-	petItems := make([]PetListItem, len(pets))
-	for i, p := range pets {
-		petItems[i] = petToListItem(p)
-	}
-
-	// Derive owner info using MAX (consistent with List handler's aggregation)
-	bestName, bestPhone, bestEmail := "", "", ""
-	for _, p := range pets {
-		if p.FirstName > bestName {
-			bestName = p.FirstName
-		}
-		if p.Phone > bestPhone {
-			bestPhone = p.Phone
-		}
-		if p.Email > bestEmail {
-			bestEmail = p.Email
-		}
-	}
-
-	owner := OwnerWithPets{
-		OwnerItem: OwnerItem{
-			PersonalID: personalID,
-			Name:       bestName,
-			Phone:      bestPhone,
-			Email:      bestEmail,
-			PetCount:   len(pets),
-		},
-		Pets: petItems,
-	}
-
-	writeJSON(w, http.StatusOK, owner)
+	writeJSON(w, http.StatusOK, h.ownerCard(r, personalID, pets))
 }
 
 // exactOwnerLookup writes the one owner with exactly this personal ID,
@@ -220,14 +199,16 @@ func (h *OwnerHandler) exactOwnerLookup(w http.ResponseWriter, personalID string
 		Name     string
 		Phone    string
 		Email    string
-		PetCount int `gorm:"column:pet_count"`
+		PetCount int    `gorm:"column:pet_count"`
+		PetNames string `gorm:"column:pet_names"`
 	}
-	h.db.Raw(`SELECT MAX(first_name) AS name, MAX(phone) AS phone, MAX(email) AS email, COUNT(*)::int AS pet_count
+	h.db.Raw(`SELECT MAX(first_name) AS name, MAX(phone) AS phone, MAX(email) AS email, COUNT(*)::int AS pet_count,
+			COALESCE(string_agg(NULLIF(TRIM(name), ''), chr(31) ORDER BY id DESC), '') AS pet_names
 		FROM pets WHERE TRIM(uuid) IN (?, ?)`, personalID, trimmed).Scan(&row)
 	if row.PetCount == 0 {
 		return false
 	}
-	owners := []OwnerItem{{PersonalID: personalID, Name: row.Name, Phone: row.Phone, Email: row.Email, PetCount: row.PetCount}}
+	owners := []OwnerItem{{PersonalID: personalID, Name: row.Name, Phone: row.Phone, Email: row.Email, PetCount: row.PetCount, PetNames: splitPetNames(row.PetNames)}}
 	writeJSON(w, http.StatusOK, PaginatedResponse{Data: owners, Total: 1, Page: 1, PageSize: 1, TotalPages: 1})
 	return true
 }

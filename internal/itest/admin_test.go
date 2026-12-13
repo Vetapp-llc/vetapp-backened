@@ -71,6 +71,9 @@ func TestAdminTransactions(t *testing.T) {
 
 func TestPromoListsOwnClinicSignups(t *testing.T) {
 	reset(t)
+	// Both clinic owners in admin mode, so the scoping is what is tested.
+	unlockAdminMode(t, vetA)
+	unlockAdminMode(t, vetB)
 	// The promo code is the vet's own `website` value, not the clinic code.
 	must(t, db.Model(&models.User{}).Where("id = ?", vetA).Update("website", "vetapp777").Error)
 	must(t, db.Model(&models.User{}).Where("id = ?", owner).Update("website", "vetapp777").Error)

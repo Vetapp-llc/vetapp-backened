@@ -34,6 +34,7 @@ func TestRegisterIsOwnerOnlyAndPersonalIDUnique(t *testing.T) {
 // Codex review #4: a disabled account's token stops working at once.
 func TestDisabledAccountTokenRejected(t *testing.T) {
 	reset(t)
+	unlockAdminMode(t, vetA)
 	tok := token(t, vetA2)
 	req := func() int {
 		r, _ := http.NewRequest("GET", srv.URL+"/api/staff", nil)

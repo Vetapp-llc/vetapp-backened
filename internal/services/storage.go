@@ -195,6 +195,30 @@ func (s *StorageService) SignedURL(objectKey string, ttl time.Duration) (string,
 	return strings.TrimRight(s.cfg.SupabaseURL, "/") + "/storage/v1" + out.SignedURL, nil
 }
 
+// Fetch reads a stored object with the service key, for small files the
+// API serves itself (profile photos). The caller closes the body.
+func (s *StorageService) Fetch(objectKey string) (io.ReadCloser, error) {
+	if !s.Enabled() {
+		return nil, fmt.Errorf("storage: not configured")
+	}
+	endpoint := fmt.Sprintf("%s/storage/v1/object/%s/%s",
+		strings.TrimRight(s.cfg.SupabaseURL, "/"), s.cfg.SupabaseBucket, objectKey)
+	req, err := http.NewRequest(http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+s.cfg.SupabaseServiceKey)
+	resp, err := s.client.Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("storage: fetch failed: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		resp.Body.Close()
+		return nil, fmt.Errorf("storage: fetch status %d", resp.StatusCode)
+	}
+	return resp.Body, nil
+}
+
 // Delete removes an object. A failure here is not fatal to the caller:
 // the database row is what the app reads, so an orphaned object costs
 // storage but never shows a broken file to a user.
