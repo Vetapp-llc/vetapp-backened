@@ -105,6 +105,7 @@ var testClinicZips = map[string]bool{"999000999": true}
 // testEmails are the QA accounts (see vetapp-mobile/creds.txt).
 var testEmails = map[string]bool{
 	"owner.test@vetapp.ge": true, "vet.test@vetapp.ge": true, "admin.test@vetapp.ge": true,
+	"vet2.test@vetapp.ge": true, "vet3.test@vetapp.ge": true, "vet4.test@vetapp.ge": true,
 }
 
 // Caps on one run. A normal night moves a handful of rows; anything near
