@@ -24,12 +24,15 @@ func NewPaymentHandler(db *gorm.DB) *PaymentHandler {
 
 // RecordPaymentRequest is the request body for recording a payment.
 type RecordPaymentRequest struct {
-	UUID         string `json:"uuid" validate:"required"`                   // Pet ID
-	Date         string `json:"date"`                                       // Payment date; defaults to today
-	Method       string `json:"method" validate:"required,oneof=card cash"` // card or cash
-	Amount       string `json:"amount" validate:"required"`                 // Amount in GEL
-	Owner        string `json:"owner"`                                      // Owner personal ID
-	ProcedureIDs []uint `json:"procedure_ids"`                              // Procedures to mark paid; empty = all of the pet's unpaid items that day
+	UUID   string `json:"uuid" validate:"required"`                         // Pet ID
+	Date   string `json:"date"`                                             // Payment date; defaults to today
+	Method string `json:"method" validate:"required,oneof=card cash mixed"` // card, cash, or mixed (part of each)
+	Amount string `json:"amount" validate:"required"`                       // Amount in GEL (the whole payment)
+	// Mixed payments only: the cash and card parts; they must add up to Amount.
+	CashAmount   string `json:"cash_amount,omitempty"`
+	CardAmount   string `json:"card_amount,omitempty"`
+	Owner        string `json:"owner"`         // Owner personal ID
+	ProcedureIDs []uint `json:"procedure_ids"` // Procedures to mark paid; empty = all of the pet's unpaid items that day
 }
 
 // PaymentResponse is the API response for a payment.
@@ -99,6 +102,19 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A mixed payment is stored as two rows, one cash and one card, so
+	// the PHP reports (which sum paymethod by pay = cash / card) count
+	// each part under its own method.
+	var cardPart *models.Payment
+	if req.Method == "mixed" {
+		cash, card, total := moneyCents(req.CashAmount), moneyCents(req.CardAmount), moneyCents(req.Amount)
+		if cash <= 0 || card <= 0 || cash+card != total {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "cash_amount and card_amount must both be above 0 and add up to amount"})
+			return
+		}
+		cardPart = &models.Payment{UUID: req.UUID, Date: req.Date, Method: models.PayMethodCard, Amount: req.CardAmount, SK: claims.Zip}
+	}
+
 	// The API speaks "card"/"cash"; the column stores the Georgian
 	// labels the legacy PHP frontend writes ("ბარათი" / "ნაღდი
 	// ანგარიშწორება"). Translate on the way in so the clinic's existing
@@ -110,6 +126,12 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 		Method: models.NormalizePayMethod(req.Method),
 		Amount: req.Amount,
 		SK:     claims.Zip,
+	}
+	// What the paid items get stamped with (vaccination.company).
+	itemLabel := payment.Method
+	if cardPart != nil {
+		payment.Method, payment.Amount = models.PayMethodCash, req.CashAmount
+		itemLabel = models.PayMethodMixed
 	}
 
 	// vet/paystatus.php: insert the payment, then mark the pet's unpaid
@@ -139,7 +161,7 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 		} else {
 			q = q.Where("date = ?", req.Date)
 		}
-		res := q.Updates(map[string]interface{}{"phone": "1", "company": payment.Method})
+		res := q.Updates(map[string]interface{}{"phone": "1", "company": itemLabel})
 		if res.Error != nil {
 			return res.Error
 		}
@@ -153,10 +175,23 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 		if err := tx.Create(&payment).Error; err != nil {
 			return err
 		}
+		if cardPart != nil {
+			if err := tx.Create(cardPart).Error; err != nil {
+				return err
+			}
+		}
 		return recordIdempotency(tx, r, payment.ID)
 	})
+	// A mixed payment answers with its total; the rows hold the parts.
+	respond := func() {
+		resp := paymentToResponse(payment)
+		if req.Method == "mixed" {
+			resp.Method, resp.Amount = "mixed", req.Amount
+		}
+		writeJSON(w, http.StatusCreated, resp)
+	}
 	if replayed && err == nil {
-		writeJSON(w, http.StatusCreated, paymentToResponse(payment))
+		respond()
 		return
 	}
 	if errors.Is(err, errIdempotencyMismatch) {
@@ -175,7 +210,7 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 
 	log.Info("payment_recorded", "payment_id", payment.ID, "amount", req.Amount, "method", req.Method, "items_marked", marked, "pet_id", req.UUID)
 
-	writeJSON(w, http.StatusCreated, paymentToResponse(payment))
+	respond()
 }
 
 var errAlreadyPaid = errors.New("already paid")

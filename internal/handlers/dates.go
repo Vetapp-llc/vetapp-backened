@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"regexp"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -58,6 +59,19 @@ func isMoney(s string) bool {
 }
 
 var moneyRe = regexp.MustCompile(`^[0-9]{1,9}(\.[0-9]{1,2})?$`)
+
+// moneyCents turns a valid amount ("40", "12.5", "12.50") into cents, or
+// -1 when it is not one. Exact: no floating point.
+func moneyCents(s string) int64 {
+	if !isMoney(s) {
+		return -1
+	}
+	whole, frac, _ := strings.Cut(s, ".")
+	frac = (frac + "00")[:2]
+	w, _ := strconv.ParseInt(whole, 10, 64)
+	f, _ := strconv.ParseInt(frac, 10, 64)
+	return w*100 + f
+}
 
 // numericGuard is the SQL predicate the aggregates use to skip legacy
 // free-text amounts before casting. `{0,1}` rather than `?`: GORM counts

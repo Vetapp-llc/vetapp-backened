@@ -54,6 +54,7 @@ func TestSearchCoversTreatedPetsAndPetNames(t *testing.T) {
 
 func TestRangeStatsFiltersByPeriodAndType(t *testing.T) {
 	reset(t)
+	unlockAdminMode(t, vetA)
 	for _, p := range []models.Procedure{
 		{TP: 102, TPName: "კარდიოლოგია", Price: "20", Date: "2026-10-19"},
 		{TP: 109, TPName: "რადიოლოგია", Price: "30", Date: "2026-10-19"},
@@ -173,6 +174,7 @@ func TestStockRealizeAndReturn(t *testing.T) {
 
 func TestStaffCreateRequiresPhone(t *testing.T) {
 	reset(t)
+	unlockAdminMode(t, vetA)
 	body := map[string]string{"first_name": "ნინო", "last_name": "01001001002", "email": "nino-vet@test.ge", "password": "secret1"}
 	expect(t, call(t, vetA, "POST", "/api/staff", body), http.StatusBadRequest)
 	body["phone"] = "599123456"
@@ -183,6 +185,7 @@ func TestStaffCreateRequiresPhone(t *testing.T) {
 // pets.code ("1313" on thousands of pets) used to collapse them.
 func TestClinicStatsCountsOwnersByPersonalID(t *testing.T) {
 	reset(t)
+	unlockAdminMode(t, vetA)
 	for i, uuid := range []string{"01001000001", "01001000002", "01001000002"} {
 		must(t, db.Create(&models.Pet{ID: uint(90020 + i), UUID: uuid, Name: "x", Pet: "ძაღლი", Vet: clinicA, Status: 1, Code: "1313"}).Error)
 	}

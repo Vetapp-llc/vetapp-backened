@@ -37,6 +37,10 @@ func (Payment) TableName() string { return "paymethod" }
 const (
 	PayMethodCard = "ბარათი"
 	PayMethodCash = "ნაღდი ანგარიშწორება"
+	// Stamped on procedures (vaccination.company) paid partly in cash and
+	// partly by card. paymethod never stores it: a mixed payment is one
+	// cash row and one card row.
+	PayMethodMixed = "შერეული"
 )
 
 // NormalizePayMethod maps the API's ASCII method names onto the

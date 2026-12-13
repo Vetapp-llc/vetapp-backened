@@ -295,6 +295,132 @@ const docTemplate = `{
                 }
             }
         },
+        "/auth/admin-mode": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Clinic admin mode status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.AdminModeStatus"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Leave admin mode",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.MessageResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/admin-mode/code": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Send the admin-mode code",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.AdminCodeResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/admin-mode/unlock": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Unlock admin mode with the code",
+                "parameters": [
+                    {
+                        "description": "Code",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.AdminUnlockRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.AdminModeStatus"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.AdminUnlockError"
+                        }
+                    }
+                }
+            }
+        },
         "/auth/change-password": {
             "post": {
                 "security": [
@@ -334,6 +460,82 @@ const docTemplate = `{
                         "description": "Bad Request",
                         "schema": {
                             "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/device": {
+            "post": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Register a clinic device for PIN sign-in",
+                "parameters": [
+                    {
+                        "description": "Existing device token to renew",
+                        "name": "body",
+                        "in": "body",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.DeviceRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.DeviceResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/device/staff": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Vets who can sign in with a PIN on this device",
+                "parameters": [
+                    {
+                        "description": "Device token",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.DeviceStaffRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.DeviceStaffResponse"
                         }
                     },
                     "401": {
@@ -753,6 +955,139 @@ const docTemplate = `{
                     },
                     "500": {
                         "description": "Internal Server Error",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/auth/pin": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Own PIN status",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.PinStatusResponse"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Set own PIN",
+                "parameters": [
+                    {
+                        "description": "Current password and new 4-digit PIN",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.SetPinRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.PinStatusResponse"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Remove own PIN",
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    }
+                }
+            }
+        },
+        "/auth/pin-login": {
+            "post": {
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "auth"
+                ],
+                "summary": "Sign in with a PIN on a clinic device",
+                "parameters": [
+                    {
+                        "description": "Device token, vet and PIN",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.PinLoginRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.LoginResponse"
+                        }
+                    },
+                    "401": {
+                        "description": "Unauthorized",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.PinErrorResponse"
+                        }
+                    },
+                    "429": {
+                        "description": "Too Many Requests",
                         "schema": {
                             "$ref": "#/definitions/internal_handlers.ErrorResponse"
                         }
@@ -2269,6 +2604,73 @@ const docTemplate = `{
                         }
                     }
                 }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "owners"
+                ],
+                "summary": "Update owner card",
+                "parameters": [
+                    {
+                        "type": "string",
+                        "description": "Owner personal ID",
+                        "name": "personalId",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Fields to change",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.UpdateOwnerRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.OwnerWithPets"
+                        }
+                    },
+                    "400": {
+                        "description": "Bad Request",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    },
+                    "409": {
+                        "description": "Conflict",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
             }
         },
         "/payments/daily": {
@@ -2747,6 +3149,189 @@ const docTemplate = `{
                             "items": {
                                 "$ref": "#/definitions/internal_handlers.MedicalRecord"
                             }
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/photos": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Which clinic and vet photos exist",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.PhotoIndexResponse"
+                        }
+                    }
+                }
+            }
+        },
+        "/photos/clinic": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "image/jpeg"
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Clinic photo",
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
+                        }
+                    },
+                    "404": {
+                        "description": "Not Found",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            },
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "multipart/form-data"
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Upload clinic photo",
+                "parameters": [
+                    {
+                        "type": "file",
+                        "description": "JPEG, at most 1 MiB",
+                        "name": "file",
+                        "in": "formData",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Remove clinic photo",
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    }
+                }
+            }
+        },
+        "/photos/me": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "multipart/form-data"
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Upload own photo",
+                "parameters": [
+                    {
+                        "type": "file",
+                        "description": "JPEG, at most 1 MiB",
+                        "name": "file",
+                        "in": "formData",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    }
+                }
+            },
+            "delete": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Remove own photo",
+                "responses": {
+                    "204": {
+                        "description": "No Content"
+                    }
+                }
+            }
+        },
+        "/photos/members/{id}": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "image/jpeg"
+                ],
+                "tags": [
+                    "photos"
+                ],
+                "summary": "Vet photo",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Member id",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "type": "file"
                         }
                     },
                     "404": {
@@ -4039,6 +4624,57 @@ const docTemplate = `{
                 }
             }
         },
+        "/staff/{id}/admin": {
+            "put": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "consumes": [
+                    "application/json"
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "staff"
+                ],
+                "summary": "Make a vet a clinic admin",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Vet ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "description": "Admin flag",
+                        "name": "body",
+                        "in": "body",
+                        "required": true,
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.StaffAdminRequest"
+                        }
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.StaffResponse"
+                        }
+                    },
+                    "403": {
+                        "description": "Forbidden",
+                        "schema": {
+                            "$ref": "#/definitions/internal_handlers.ErrorResponse"
+                        }
+                    }
+                }
+            }
+        },
         "/stats/admin": {
             "get": {
                 "security": [
@@ -4551,6 +5187,47 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_handlers.AdminCodeResponse": {
+            "type": "object",
+            "properties": {
+                "email": {
+                    "type": "string"
+                },
+                "expires_at": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                },
+                "sent_email": {
+                    "type": "boolean"
+                },
+                "sent_sms": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "internal_handlers.AdminModeStatus": {
+            "type": "object",
+            "properties": {
+                "email": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                },
+                "role": {
+                    "description": "owner, admin, platform, or \"\" for a vet who cannot unlock.",
+                    "type": "string"
+                },
+                "unlocked": {
+                    "type": "boolean"
+                },
+                "unlocked_until": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_handlers.AdminStats": {
             "type": "object",
             "required": [
@@ -4597,6 +5274,31 @@ const docTemplate = `{
                 },
                 "total_vets": {
                     "type": "integer"
+                }
+            }
+        },
+        "internal_handlers.AdminUnlockError": {
+            "type": "object",
+            "properties": {
+                "attempts_left": {
+                    "type": "integer"
+                },
+                "code": {
+                    "type": "string"
+                },
+                "error": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.AdminUnlockRequest": {
+            "type": "object",
+            "required": [
+                "code"
+            ],
+            "properties": {
+                "code": {
+                    "type": "string"
                 }
             }
         },
@@ -5398,6 +6100,68 @@ const docTemplate = `{
                 "current_password": {
                     "type": "string",
                     "maxLength": 200
+                }
+            }
+        },
+        "internal_handlers.DeviceRequest": {
+            "type": "object",
+            "properties": {
+                "device_token": {
+                    "description": "The browser's current device token, if it has one: it is renewed\ninstead of a new one being issued.",
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.DeviceResponse": {
+            "type": "object",
+            "properties": {
+                "device_token": {
+                    "type": "string"
+                },
+                "expires_at": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.DeviceStaffMember": {
+            "type": "object",
+            "properties": {
+                "first_name": {
+                    "type": "string"
+                },
+                "has_pin": {
+                    "type": "boolean"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "locked": {
+                    "type": "boolean"
+                }
+            }
+        },
+        "internal_handlers.DeviceStaffRequest": {
+            "type": "object",
+            "required": [
+                "device_token"
+            ],
+            "properties": {
+                "device_token": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.DeviceStaffResponse": {
+            "type": "object",
+            "properties": {
+                "clinic_name": {
+                    "type": "string"
+                },
+                "staff": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/internal_handlers.DeviceStaffMember"
+                    }
                 }
             }
         },
@@ -6205,6 +6969,30 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_handlers.OwnerSummary": {
+            "type": "object",
+            "properties": {
+                "currency": {
+                    "description": "Currency of the amounts: \"RUB\" at a clinic with a fiscal register,\notherwise \"GEL\".",
+                    "type": "string"
+                },
+                "debt": {
+                    "type": "string"
+                },
+                "firstVisit": {
+                    "type": "string"
+                },
+                "lastVisit": {
+                    "type": "string"
+                },
+                "paid": {
+                    "type": "string"
+                },
+                "procedures": {
+                    "type": "integer"
+                }
+            }
+        },
         "internal_handlers.OwnerTestResult": {
             "type": "object",
             "required": [
@@ -6280,10 +7068,24 @@ const docTemplate = `{
                 "phone"
             ],
             "properties": {
+                "address": {
+                    "description": "The caller's clinic's own card fields and visit summary.",
+                    "type": "string"
+                },
+                "discount": {
+                    "type": "integer"
+                },
                 "email": {
                     "type": "string"
                 },
+                "hasAccount": {
+                    "description": "HasAccount: the owner signed up in the app, so their name and\ncontacts are theirs to change, not the clinic's.",
+                    "type": "boolean"
+                },
                 "name": {
+                    "type": "string"
+                },
+                "notes": {
                     "type": "string"
                 },
                 "personalId": {
@@ -6291,6 +7093,13 @@ const docTemplate = `{
                 },
                 "petCount": {
                     "type": "integer"
+                },
+                "petNames": {
+                    "description": "PetNames lists the owner's pets, newest first, in list and search\nresults so a clinic can recognise the owner by the animal's name.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 },
                 "pets": {
                     "type": "array",
@@ -6300,6 +7109,9 @@ const docTemplate = `{
                 },
                 "phone": {
                     "type": "string"
+                },
+                "summary": {
+                    "$ref": "#/definitions/internal_handlers.OwnerSummary"
                 }
             }
         },
@@ -6472,6 +7284,12 @@ const docTemplate = `{
                 "date": {
                     "type": "string"
                 },
+                "died": {
+                    "type": "boolean"
+                },
+                "diedOn": {
+                    "type": "string"
+                },
                 "id": {
                     "type": "string"
                 },
@@ -6482,6 +7300,9 @@ const docTemplate = `{
                     }
                 },
                 "name": {
+                    "type": "string"
+                },
+                "notes": {
                     "type": "string"
                 },
                 "ownerEmail": {
@@ -6512,6 +7333,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "vet": {
+                    "type": "string"
+                },
+                "weight": {
+                    "description": "Card fields from vetapp_private (migration 035). Weight in kg as a\ndecimal string, \"\" when not recorded. Notes are the caller's\nclinic's own.",
                     "type": "string"
                 }
             }
@@ -6601,6 +7426,65 @@ const docTemplate = `{
                 },
                 "status": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_handlers.PhotoIndexResponse": {
+            "type": "object",
+            "properties": {
+                "clinic": {
+                    "type": "integer"
+                },
+                "members": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "integer",
+                        "format": "int64"
+                    }
+                }
+            }
+        },
+        "internal_handlers.PinErrorResponse": {
+            "type": "object",
+            "properties": {
+                "attempts_left": {
+                    "type": "integer"
+                },
+                "code": {
+                    "type": "string"
+                },
+                "error": {
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.PinLoginRequest": {
+            "type": "object",
+            "required": [
+                "device_token",
+                "pin",
+                "user_id"
+            ],
+            "properties": {
+                "device_token": {
+                    "type": "string"
+                },
+                "pin": {
+                    "type": "string"
+                },
+                "user_id": {
+                    "type": "integer"
+                }
+            }
+        },
+        "internal_handlers.PinStatusResponse": {
+            "type": "object",
+            "properties": {
+                "has_pin": {
+                    "type": "boolean"
+                },
+                "locked": {
+                    "type": "boolean"
                 }
             }
         },
@@ -6974,7 +7858,14 @@ const docTemplate = `{
             ],
             "properties": {
                 "amount": {
-                    "description": "Amount in GEL",
+                    "description": "Amount in GEL (the whole payment)",
+                    "type": "string"
+                },
+                "card_amount": {
+                    "type": "string"
+                },
+                "cash_amount": {
+                    "description": "Mixed payments only: the cash and card parts; they must add up to Amount.",
                     "type": "string"
                 },
                 "date": {
@@ -6982,11 +7873,12 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "method": {
-                    "description": "card or cash",
+                    "description": "card, cash, or mixed (part of each)",
                     "type": "string",
                     "enum": [
                         "card",
-                        "cash"
+                        "cash",
+                        "mixed"
                     ]
                 },
                 "owner": {
@@ -7151,6 +8043,21 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_handlers.SetPinRequest": {
+            "type": "object",
+            "required": [
+                "current_password",
+                "pin"
+            ],
+            "properties": {
+                "current_password": {
+                    "type": "string"
+                },
+                "pin": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_handlers.SexCount": {
             "type": "object",
             "required": [
@@ -7232,6 +8139,14 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_handlers.StaffAdminRequest": {
+            "type": "object",
+            "properties": {
+                "admin": {
+                    "type": "boolean"
+                }
+            }
+        },
         "internal_handlers.StaffResponse": {
             "type": "object",
             "required": [
@@ -7256,6 +8171,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "phone": {
+                    "type": "string"
+                },
+                "role": {
+                    "description": "owner, admin, or empty for a regular vet (see admin_mode.go).",
                     "type": "string"
                 },
                 "status": {
@@ -7343,6 +8262,29 @@ const docTemplate = `{
                 }
             }
         },
+        "internal_handlers.UpdateOwnerRequest": {
+            "type": "object",
+            "properties": {
+                "address": {
+                    "type": "string"
+                },
+                "discount": {
+                    "type": "integer"
+                },
+                "email": {
+                    "type": "string"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "notes": {
+                    "type": "string"
+                },
+                "phone": {
+                    "type": "string"
+                }
+            }
+        },
         "internal_handlers.UpdatePetRequest": {
             "type": "object",
             "properties": {
@@ -7364,6 +8306,12 @@ const docTemplate = `{
                 "date": {
                     "type": "string"
                 },
+                "died": {
+                    "type": "boolean"
+                },
+                "diedOn": {
+                    "type": "string"
+                },
                 "email": {
                     "type": "string"
                 },
@@ -7371,6 +8319,9 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "name": {
+                    "type": "string"
+                },
+                "notes": {
                     "type": "string"
                 },
                 "pet": {
@@ -7386,6 +8337,10 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "variety": {
+                    "type": "string"
+                },
+                "weight": {
+                    "description": "Card fields (migration 035). Weight \"\" clears it; Died false\nclears the date of death; Notes are the caller's clinic's.",
                     "type": "string"
                 }
             }

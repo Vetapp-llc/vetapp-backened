@@ -120,6 +120,9 @@ func TestShopCRUDScopedWithTotals(t *testing.T) {
 
 func TestPricesScopedAndFreeText(t *testing.T) {
 	reset(t)
+	// Both clinic owners in admin mode, so the scoping is what is tested.
+	unlockAdminMode(t, vetA)
+	unlockAdminMode(t, vetB)
 	r := call(t, vetA, "POST", "/api/prices", map[string]string{"name": "კონსულტაცია", "price": "15/30"})
 	expect(t, r, http.StatusCreated)
 	var p struct{ ID uint }
@@ -241,6 +244,9 @@ func TestAppointmentsUseAppointmentDayAndPerVetSlots(t *testing.T) {
 
 func TestStaffManagedByClinicWithSoftRemoval(t *testing.T) {
 	reset(t)
+	// Both clinic owners in admin mode, so the scoping is what is tested.
+	unlockAdminMode(t, vetA)
+	unlockAdminMode(t, vetB)
 	r := call(t, vetA, "GET", "/api/staff", nil)
 	expect(t, r, http.StatusOK)
 	var staff []struct{ ID uint }
@@ -308,4 +314,32 @@ func TestDisabledAccountCannotSignIn(t *testing.T) {
 
 	must(t, db.Model(&models.User{}).Where("id = ?", 9102).Update("status", "F").Error)
 	expect(t, call(t, 0, "POST", "/api/auth/login", map[string]string{"email": "dup@test.ge", "password": "pw123456"}), http.StatusUnauthorized)
+}
+
+func TestMixedPaymentStoresACashAndACardRow(t *testing.T) {
+	reset(t)
+	item := insertProc(t, models.Procedure{UUID: fmt.Sprint(petA), TP: 1, SK: clinicA, Phone: "0", Price: "50", Date: "2026-09-24"})
+
+	// Parts that do not add up to the total are refused, and nothing is paid.
+	expect(t, call(t, vetA, "POST", "/api/payments/record", map[string]interface{}{
+		"uuid": fmt.Sprint(petA), "date": "2026-09-24", "method": "mixed", "amount": "50",
+		"cash_amount": "20", "card_amount": "20", "procedure_ids": []uint{item.ID},
+	}), http.StatusBadRequest)
+
+	expect(t, call(t, vetA, "POST", "/api/payments/record", map[string]interface{}{
+		"uuid": fmt.Sprint(petA), "date": "2026-09-24", "method": "mixed", "amount": "50",
+		"cash_amount": "20.5", "card_amount": "29.50", "procedure_ids": []uint{item.ID},
+	}), http.StatusCreated)
+
+	var rows []models.Payment
+	must(t, db.Order("id").Find(&rows).Error)
+	if len(rows) != 2 || rows[0].Method != models.PayMethodCash || rows[0].Amount != "20.5" ||
+		rows[1].Method != models.PayMethodCard || rows[1].Amount != "29.50" {
+		t.Fatalf("paymethod rows = %+v", rows)
+	}
+	var got models.Procedure
+	must(t, db.First(&got, item.ID).Error)
+	if got.Phone != "1" || got.Company != models.PayMethodMixed {
+		t.Errorf("paid item = phone %q company %q", got.Phone, got.Company)
+	}
 }

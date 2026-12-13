@@ -110,6 +110,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	procFileHandler := handlers.NewProcedureFileHandler(db, storageService)
 	adminHandler := handlers.NewAdminHandler(db)
 	clinicFileHandler := handlers.NewClinicProcedureFileHandler(db, storageService)
+	photoHandler := handlers.NewProfilePhotoHandler(db, storageService)
 
 	// --- Swagger UI ---
 	r.Get("/swagger/*", httpSwagger.WrapHandler)
@@ -124,6 +125,9 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		r.Post("/login", authHandler.Login)
 		r.Post("/register", authHandler.Register)
 		r.Post("/refresh", authHandler.Refresh)
+		// Quick PIN sign-in on a clinic computer (see handlers/staff_pin.go).
+		r.Post("/device/staff", authHandler.DeviceStaff)
+		r.Post("/pin-login", authHandler.PinLogin)
 		r.Post("/otp/send", authHandler.OTPSend)
 		r.Post("/otp/verify", authHandler.OTPVerify)
 		r.Post("/password-reset", authHandler.PasswordReset)
@@ -154,6 +158,15 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 			// which is the "I forgot my password" OTP recovery flow.
 			r.Post("/change-password", authHandler.ChangePassword)
 			r.Post("/email/verify/send", authHandler.SendEmailVerification)
+			r.Post("/device", authHandler.RegisterDevice)
+			r.Get("/pin", authHandler.PinStatus)
+			r.Put("/pin", authHandler.SetPin)
+			r.Delete("/pin", authHandler.DeletePin)
+			// Clinic admin mode (handlers/admin_mode.go)
+			r.Get("/admin-mode", authHandler.AdminMode)
+			r.Post("/admin-mode/code", authHandler.AdminModeCode)
+			r.Post("/admin-mode/unlock", authHandler.AdminModeUnlock)
+			r.Delete("/admin-mode", authHandler.AdminModeLock)
 		})
 	})
 
@@ -161,6 +174,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	r.Get("/api/subscriptions/packages", subHandler.Packages)
 	r.Post("/api/subscriptions/callback", subHandler.Callback)
 	r.Post("/api/subscriptions/apple-notifications", subHandler.AppleNotification)
+	r.Post("/api/fiscal/poll", paymentHandler.FiscalPoll)
 
 	// Public pet profile (no auth — used by QR code scanning)
 	r.Get("/api/subscriptions/return", subHandler.Return)
@@ -172,6 +186,8 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	// --- Protected routes (JWT required) ---
 	r.Route("/api", func(r chi.Router) {
 		r.Use(middleware.Auth(db, authService))
+		// Revenue, promo and staff/price changes need clinic admin mode.
+		clinicAdmin := handlers.RequireClinicAdmin(db)
 
 		// Auth - authenticated routes are registered on the /api/auth
 		// subrouter above (see the comment there); mounting them here
@@ -199,6 +215,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
 			r.Get("/", ownerHandler.List)
 			r.Get("/{personalId}", ownerHandler.Get)
+			r.Put("/{personalId}", ownerHandler.Update)
 		})
 
 		// Procedure reference data — constant lookup lists (vaccine
@@ -225,7 +242,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		// Stats - vet/admin (clinic), admin-only (admin)
 		r.Route("/stats", func(r chi.Router) {
 			r.Group(func(r chi.Router) {
-				r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
+				r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin), clinicAdmin)
 				r.Get("/clinic", statsHandler.Clinic)
 				r.Get("/clinic/daily", statsHandler.DailyClinic)
 				r.Get("/clinic/monthly", statsHandler.MonthlyClinic)
@@ -257,7 +274,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		})
 
 		// Owners who used this clinic's promo code (vet/promo.php)
-		r.With(middleware.RequireRole(models.RoleVet, models.RoleAdmin)).Get("/promo", adminHandler.Promo)
+		r.With(middleware.RequireRole(models.RoleVet, models.RoleAdmin), clinicAdmin).Get("/promo", adminHandler.Promo)
 
 		// Notifications - admin only
 		r.Route("/notifications", func(r chi.Router) {
@@ -288,30 +305,34 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		// Payments - vet/admin only
 		r.Route("/payments", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
-			r.Post("/record", paymentHandler.Record)
-			r.Get("/daily", paymentHandler.Daily)
-			r.Get("/history", paymentHandler.History)
+			r.Post("/record", paymentHandler.LegacyOnly(paymentHandler.Record))
+			r.Get("/fiscal", paymentHandler.FiscalStatus)
+			r.Post("/fiscal", paymentHandler.FiscalSale)
+			r.Post("/fiscal/shift", paymentHandler.FiscalShift)
+			r.Post("/fiscal/refund", paymentHandler.FiscalRefund)
+			r.With(clinicAdmin).Get("/daily", paymentHandler.Daily)
+			r.With(clinicAdmin).Get("/history", paymentHandler.History)
 		})
 
 		// Prices - vet/admin only
 		r.Route("/prices", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
 			r.Get("/", priceHandler.List)
-			r.Post("/", priceHandler.Create)
-			r.Put("/{id}", priceHandler.Update)
-			r.Delete("/{id}", priceHandler.Delete)
+			r.With(clinicAdmin).Post("/", priceHandler.Create)
+			r.With(clinicAdmin).Put("/{id}", priceHandler.Update)
+			r.With(clinicAdmin).Delete("/{id}", priceHandler.Delete)
 		})
 
 		// Shop (retail sales) - vet/admin only
 		r.Route("/shop", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
 			r.Get("/", shopHandler.List)
-			r.Post("/", shopHandler.Create)
+			r.Post("/", paymentHandler.LegacyOnly(shopHandler.Create))
 			r.Get("/products", shopHandler.ListProducts)
 			r.Post("/products", shopHandler.CreateProduct)
 			r.Put("/products/{id}", shopHandler.UpdateProduct)
 			r.Delete("/products/{id}", shopHandler.DeleteProduct)
-			r.Post("/realize", shopHandler.Realize)
+			r.Post("/realize", paymentHandler.LegacyOnly(shopHandler.Realize))
 			r.Put("/{id}", shopHandler.Update)
 			r.Delete("/{id}", shopHandler.Delete)
 		})
@@ -320,9 +341,22 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		r.Route("/staff", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
 			r.Get("/", staffHandler.List)
-			r.Post("/", staffHandler.Create)
-			r.Put("/{id}", staffHandler.Update)
-			r.Delete("/{id}", staffHandler.Delete)
+			r.With(clinicAdmin).Post("/", staffHandler.Create)
+			r.With(clinicAdmin).Put("/{id}", staffHandler.Update)
+			r.With(clinicAdmin).Put("/{id}/admin", staffHandler.SetAdmin)
+			r.With(clinicAdmin).Delete("/{id}", staffHandler.Delete)
+		})
+
+		// Clinic photo and vets' own photos (handlers/profile_photos.go)
+		r.Route("/photos", func(r chi.Router) {
+			r.Use(middleware.RequireRole(models.RoleVet))
+			r.Get("/", photoHandler.Index)
+			r.Get("/clinic", photoHandler.GetClinic)
+			r.Put("/clinic", photoHandler.PutClinic)
+			r.Delete("/clinic", photoHandler.DeleteClinic)
+			r.Put("/me", photoHandler.PutMe)
+			r.Delete("/me", photoHandler.DeleteMe)
+			r.Get("/members/{id}", photoHandler.GetMember)
 		})
 
 		// Owner portal - owner only (mobile app)

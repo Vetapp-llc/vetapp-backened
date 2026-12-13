@@ -51,6 +51,7 @@ const (
 var (
 	smsMu         sync.Mutex
 	smsSent       []string
+	adminModeOn   sync.Map // user id → true: their new sessions start unlocked
 	storedObjects sync.Map
 	db            *gorm.DB
 	srv           *httptest.Server
@@ -137,8 +138,11 @@ func reset(t *testing.T) {
 	smsMu.Lock()
 	smsSent = nil
 	smsMu.Unlock()
+	adminModeOn.Clear()
 	db.Exec(`DELETE FROM sms_runs`)
-	must(t, db.Exec(`TRUNCATE vetapp_private.account_deletion_requests, vetapp_private.auth_sessions, vetapp_private.request_limits, vetapp_private.apple_purchase_accounts RESTART IDENTITY`).Error)
+	must(t, db.Exec(`TRUNCATE vetapp_private.account_deletion_requests, vetapp_private.auth_sessions, vetapp_private.request_limits, vetapp_private.apple_purchase_accounts,
+		vetapp_private.pet_profiles, vetapp_private.clinic_pet_notes, vetapp_private.clinic_owner_profiles,
+		vetapp_private.admin_unlocks, vetapp_private.clinic_admins RESTART IDENTITY`).Error)
 	must(t, db.Exec(`TRUNCATE app_changes, idempotency_keys, memberlogin_members, pets, vaccination, paymethod, shop, prices,
 		eals, alergy, operationdate, homepro, pro, procedure_files, payments_ipay, analysefile, otp_codes, pet_share_tokens, shop_products, shop_sale_items,
 		owner_hidden_pets, pet_transfers, home_procedure_schedules, pet_trials, pet_transfer_requests, owner_push_devices RESTART IDENTITY CASCADE`).Error)
@@ -181,7 +185,20 @@ func token(t *testing.T, id uint) string {
 	must(t, db.First(&u, id).Error)
 	pair, err := auth.StartSession(db, &u, false)
 	must(t, err)
+	if _, on := adminModeOn.Load(id); on {
+		claims, err := auth.ValidateAccessToken(pair.AccessToken)
+		must(t, err)
+		must(t, db.Exec(`INSERT INTO vetapp_private.admin_unlocks (session_id, user_id, unlocked_until, expires_at)
+			VALUES (?, ?, now() + interval '1 hour', now() + interval '1 day')`, claims.SessionID, id).Error)
+	}
 	return pair.AccessToken
+}
+
+// unlockAdminMode makes the user's later sessions start in clinic admin
+// mode, as if they had entered the one-time code (handlers/admin_mode.go).
+func unlockAdminMode(t *testing.T, id uint) {
+	t.Helper()
+	adminModeOn.Store(id, true)
 }
 
 type resp struct {

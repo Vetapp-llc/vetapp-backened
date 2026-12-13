@@ -112,6 +112,12 @@ func eraseOwner(tx *gorm.DB, user models.User) error {
 		if other > 0 {
 			return errDeletionIdentityShared
 		}
+		// Clinics' own address, discount and notes for this owner.
+		if forms := personalIDForms(identity); len(forms) > 0 {
+			if err := tx.Exec(`DELETE FROM vetapp_private.clinic_owner_profiles WHERE personal_id IN ?`, forms).Error; err != nil {
+				return err
+			}
+		}
 		// Lock pets before their dependent records, matching ordinary pet
 		// mutations; the legacy sync's change triggers preserve tombstones.
 		var pets []models.Pet

@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"errors"
 	"log/slog"
+	"strings"
 	"time"
 
 	"vetapp-backend/internal/models"
@@ -34,6 +35,7 @@ func (s *AuthService) StartSession(db *gorm.DB, user *models.User, mfa bool) (*T
 			return ErrInvalidSession
 		}
 		var err error
+		withClinicName(tx, &current)
 		tokens, err = s.generateTokenPair(&current, id, expires, mfa)
 		if err != nil {
 			return err
@@ -64,6 +66,7 @@ func (s *AuthService) RotateSession(db *gorm.DB, refresh string) (*TokenPair, er
 		(current.IsAdmin() && s.AdminMFARequired(current.ID) && !claims.MFA) {
 		return nil, ErrInvalidSession
 	}
+	withClinicName(db, &current)
 	tokens, err := s.generateTokenPair(&current, claims.SessionID, claims.ExpiresAt.Time, claims.MFA)
 	if err != nil {
 		return nil, err
@@ -106,7 +109,7 @@ func StartSecurityStateCleanup(ctx context.Context, db *gorm.DB) {
 		ticker := time.NewTicker(time.Hour)
 		defer ticker.Stop()
 		for {
-			for _, table := range []string{sessionTable, "vetapp_private.request_limits"} {
+			for _, table := range []string{sessionTable, "vetapp_private.request_limits", "vetapp_private.clinic_devices", "vetapp_private.admin_unlocks"} {
 				if err := db.WithContext(ctx).Exec("DELETE FROM " + table + " WHERE expires_at <= now()").Error; err != nil {
 					slog.Warn("security state cleanup failed", "table", table)
 				}
@@ -118,4 +121,21 @@ func StartSecurityStateCleanup(ctx context.Context, db *gorm.DB) {
 			}
 		}
 	}()
+}
+
+// withClinicName fills in the clinic's name for a vet whose own row has
+// none. Only a clinic's first account carries company_name (that is how
+// the PHP site registers clinics); the vets added later share its clinic
+// code but not its name, and the portal shows the clinic by that name.
+// The row itself is not changed.
+func withClinicName(db *gorm.DB, user *models.User) {
+	if user.GroupID != models.RoleVet || strings.TrimSpace(user.CompanyName) != "" || strings.TrimSpace(user.Zip) == "" {
+		return
+	}
+	var name string
+	if err := db.Raw(`SELECT TRIM(company_name) FROM memberlogin_members
+		WHERE zip = ? AND group_id = ? AND status = 'T' AND TRIM(COALESCE(company_name, '')) <> ''
+		ORDER BY id LIMIT 1`, user.Zip, models.RoleVet).Scan(&name).Error; err == nil {
+		user.CompanyName = name
+	}
 }

@@ -42,6 +42,8 @@ type StaffResponse struct {
 	Email     string `json:"email" validate:"required"`
 	Phone     string `json:"phone" validate:"required"`
 	Status    string `json:"status" validate:"required"`
+	// owner, admin, or empty for a regular vet (see admin_mode.go).
+	Role string `json:"role,omitempty"`
 }
 
 func staffToResponse(u models.User) StaffResponse {
@@ -76,9 +78,17 @@ func (h *StaffHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Owner/admin badges are extra: the list (the clinic menu, the visit
+	// form's vet picker) must load even if they cannot be read.
+	roles, err := clinicRoles(h.db.WithContext(r.Context()), clinic)
+	if err != nil {
+		middleware.RequestLogger(r).Warn("staff_roles_unavailable", "error", err)
+		roles = map[uint]string{}
+	}
 	items := make([]StaffResponse, len(users))
 	for i, u := range users {
 		items[i] = staffToResponse(u)
+		items[i].Role = roles[u.ID]
 	}
 
 	writeJSON(w, http.StatusOK, items)
@@ -171,6 +181,9 @@ func (h *StaffHandler) Update(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "staff member not found"})
 		return
 	}
+	if !guardStaffChange(w, r, h.db.WithContext(r.Context()), user) {
+		return
+	}
 
 	var req UpdateStaffRequest
 	if err := decodeAndValidate(r, &req); err != nil {
@@ -229,6 +242,9 @@ func (h *StaffHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "you cannot remove your own account"})
 		return
 	}
+	if !guardStaffChange(w, r, h.db.WithContext(r.Context()), user) {
+		return
+	}
 
 	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Model(&user).Updates(map[string]interface{}{
@@ -236,6 +252,9 @@ func (h *StaffHandler) Delete(w http.ResponseWriter, r *http.Request) {
 			"zip":    removedStaffZip,
 			"status": "F",
 		}).Error; err != nil {
+			return err
+		}
+		if err := tx.Exec("DELETE FROM "+clinicAdminsTable+" WHERE user_id = ?", user.ID).Error; err != nil {
 			return err
 		}
 		return services.RevokeUserSessions(tx, user.ID)
