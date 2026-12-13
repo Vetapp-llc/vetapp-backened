@@ -161,6 +161,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 	r.Get("/api/subscriptions/packages", subHandler.Packages)
 	r.Post("/api/subscriptions/callback", subHandler.Callback)
 	r.Post("/api/subscriptions/apple-notifications", subHandler.AppleNotification)
+	r.Post("/api/fiscal/poll", paymentHandler.FiscalPoll)
 
 	// Public pet profile (no auth — used by QR code scanning)
 	r.Get("/api/subscriptions/return", subHandler.Return)
@@ -288,7 +289,10 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		// Payments - vet/admin only
 		r.Route("/payments", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
-			r.Post("/record", paymentHandler.Record)
+			r.Post("/record", paymentHandler.LegacyOnly(paymentHandler.Record))
+			r.Get("/fiscal", paymentHandler.FiscalStatus)
+			r.Post("/fiscal", paymentHandler.FiscalSale)
+			r.Post("/fiscal/shift", paymentHandler.FiscalShift)
 			r.Get("/daily", paymentHandler.Daily)
 			r.Get("/history", paymentHandler.History)
 		})
@@ -306,12 +310,12 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 		r.Route("/shop", func(r chi.Router) {
 			r.Use(middleware.RequireRole(models.RoleVet, models.RoleAdmin))
 			r.Get("/", shopHandler.List)
-			r.Post("/", shopHandler.Create)
+			r.Post("/", paymentHandler.LegacyOnly(shopHandler.Create))
 			r.Get("/products", shopHandler.ListProducts)
 			r.Post("/products", shopHandler.CreateProduct)
 			r.Put("/products/{id}", shopHandler.UpdateProduct)
 			r.Delete("/products/{id}", shopHandler.DeleteProduct)
-			r.Post("/realize", shopHandler.Realize)
+			r.Post("/realize", paymentHandler.LegacyOnly(shopHandler.Realize))
 			r.Put("/{id}", shopHandler.Update)
 			r.Delete("/{id}", shopHandler.Delete)
 		})
