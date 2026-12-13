@@ -174,3 +174,30 @@ func TestMyGuard(t *testing.T) {
 		t.Fatalf("got %q %#v", where, args)
 	}
 }
+
+func TestRowExclusionCoversEveryClinicColumn(t *testing.T) {
+	ex := &exclusions{personalIDs: map[string]bool{"01024065601": true}, zips: map[string]bool{"999000999": true},
+		rows: map[string]map[int64]string{}}
+	cases := []struct {
+		table string
+		r     row
+		test  bool
+	}{
+		{"paymethod", row{"zip": "999000999"}, true},
+		{"pets", row{"vet": "999000999", "uuid": "01001000000"}, true},
+		{"vaccination", row{"sk": " 999000999 ", "owner": "01001000000"}, true},
+		{"alergy", row{"sk": "999000999"}, true},
+		// Test owners: an account's ID, or any ID in the 999 range.
+		{"pets", row{"vet": "405284393", "uuid": "99900000101"}, true},
+		{"vaccination", row{"sk": "405284393", "owner": "01024065601"}, true},
+		// Real clinics and owners go through.
+		{"pets", row{"vet": "405284393", "uuid": "01001000000"}, false},
+		{"vaccination", row{"sk": "405284393", "owner": "61001000000"}, false},
+		{"paymethod", row{"zip": "400400071"}, false},
+	}
+	for _, c := range cases {
+		if got := ex.rowExclusion(c.table, c.r) != ""; got != c.test {
+			t.Errorf("%s %v: excluded = %v, want %v", c.table, c.r, got, c.test)
+		}
+	}
+}
