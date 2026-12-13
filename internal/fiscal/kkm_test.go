@@ -18,7 +18,7 @@ func TestReceiptProof(t *testing.T) {
 	status := 0
 	const qr = "t=20261213T115509&fn=9999078900002838&i=4&s=10.00&n=1&fp=123"
 	r := Result{Status: &status, Command: "RegisterCheck", IdCommand: "id", QRCode: qr, Cash: "0", ElectronicPayment: "10.0", CheckNumber: 4}
-	valid := func(r Result) bool { _, _, ok := r.Proof("id", "9999078900002838", 0, 1000); return ok }
+	valid := func(r Result) bool { _, _, ok := r.Proof("id", "9999078900002838", 0, 1000, false); return ok }
 	if !valid(r) {
 		t.Fatal("valid receipt")
 	}

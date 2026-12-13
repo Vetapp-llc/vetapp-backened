@@ -60,8 +60,9 @@ type Result struct {
 	Cash, ElectronicPayment           json.Number
 }
 type Poll struct {
-	Health Health
-	Result *Result
+	Refunds bool
+	Health  Health
+	Result  *Result
 }
 type Shift struct {
 	Device
@@ -83,7 +84,7 @@ func matches(s string, n int64) bool {
 }
 
 // KKMServer exposes fiscal identifiers in QRCode, not a guaranteed FiscalSign field.
-func (r Result) Proof(id, fn string, cash, card int64) (document, signature string, ok bool) {
+func (r Result) Proof(id, fn string, cash, card int64, refund bool) (document, signature string, ok bool) {
 	if r.Status == nil || *r.Status != 0 || r.Error != "" || r.IdCommand != id || r.Command != "RegisterCheck" || r.CheckNumber <= 0 ||
 		!matches(r.Cash.String(), cash) || !matches(r.ElectronicPayment.String(), card) {
 		return
@@ -97,7 +98,11 @@ func (r Result) Proof(id, fn string, cash, card int64) (document, signature stri
 			return
 		}
 	}
-	if q.Get("fn") != fn || q.Get("n") != "1" || !matches(q.Get("s"), cash+card) ||
+	kind := "1"
+	if refund {
+		kind = "2"
+	}
+	if q.Get("fn") != fn || q.Get("n") != kind || !matches(q.Get("s"), cash+card) ||
 		q.Get("i") != strconv.FormatInt(r.CheckNumber, 10) || !digits.MatchString(q.Get("fp")) || len(q.Get("fp")) > 10 {
 		return
 	}

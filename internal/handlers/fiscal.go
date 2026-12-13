@@ -26,12 +26,23 @@ type register struct {
 	Zip, Serial, Inn, Fn  string
 	TaxSystem, Vat, Shift int
 	LastSeen              time.Time
+	RefundAgent           bool
 }
 
 func (reg register) online() bool { return time.Since(reg.LastSeen) < 20*time.Second }
 
-type cashier struct{ Name, Inn string }
+type cashier struct {
+	Name, Inn string
+	CanRefund bool
+}
 type receiptSummary struct {
+	RefundOf         string          `json:"refund_of,omitempty"`
+	RefundState      string          `json:"refund_state,omitempty"`
+	OriginalDocument string          `json:"original_document,omitempty"`
+	Reserved         bool            `json:"reserved,omitempty"`
+	Reservation      string          `json:"reservation,omitempty"`
+	Lines            json.RawMessage `json:"lines"`
+
 	ID           string          `json:"id"`
 	State        string          `json:"state"`
 	Cash         int64           `json:"cash"`
@@ -44,6 +55,7 @@ type receiptSummary struct {
 	Fn           string          `json:"fn"`
 }
 type registerStatus struct {
+	CanRefund    bool             `json:"can_refund"`
 	ShiftPending bool             `json:"shift_pending"`
 	Enabled      bool             `json:"enabled"`
 	Online       bool             `json:"online"`
@@ -85,18 +97,27 @@ func (h *PaymentHandler) FiscalStatus(w http.ResponseWriter, r *http.Request) {
 		var c cashier
 		c, status.Services, err = fiscalProfile(db, reg.Zip, claims.UserID)
 		status.Cashier = c.Name
+		status.CanRefund = c.CanRefund && reg.RefundAgent
 		if err == nil {
-			err = db.Raw("SELECT EXISTS (SELECT FROM "+sales+" WHERE zip=? AND state <> 'issued')", reg.Zip).Scan(&status.Busy).Error
+			err = db.Raw("SELECT EXISTS (SELECT FROM "+sales+" WHERE zip=? AND (state <> 'issued' OR refund_owner IS NOT NULL))", reg.Zip).Scan(&status.Busy).Error
 		}
 		if err == nil {
 			status.ShiftPending, err = shiftPending(db, reg.Zip)
 		}
 		if pet := r.URL.Query().Get("pet"); err == nil {
-			scope := db.Table(sales).Where("zip=?", reg.Zip)
+			scope := db.Table(sales+" AS s").
+				Joins("LEFT JOIN "+sales+" AS r ON r.refund_of=s.id AND r.zip=s.zip").
+				Joins("LEFT JOIN "+sales+" AS original ON original.id=s.refund_of AND original.zip=s.zip").
+				Where("s.zip=?", reg.Zip)
 			if pet != "" {
-				scope = scope.Where("pet=?", pet)
+				scope = scope.Where("s.pet=?", pet)
 			}
-			err = scope.Select("id,state,cash,card,discount,procedure_ids,created_at,document,signature,fn").Order("created_at DESC").Limit(20).Find(&status.Receipts).Error
+			err = scope.Select(`s.id,s.state,s.cash,s.card,s.discount,s.procedure_ids,s.created_at,s.document,s.signature,s.fn,
+       s.refund_of,r.state AS refund_state,original.document AS original_document,
+       s.refund_owner IS NOT NULL AS reserved, CASE WHEN s.refund_owner=? THEN s.reservation END AS reservation,
+       (SELECT jsonb_agg(jsonb_build_object('name',item->'Register'->>'Name','amount',item->'Register'->'Amount'))
+          FROM jsonb_array_elements(s.payload->'CheckStrings') AS item) AS lines`, claims.UserID).
+				Order("s.refund_owner IS NOT NULL DESC, s.created_at DESC").Limit(20).Find(&status.Receipts).Error
 		}
 	}
 	if err != nil {
@@ -163,7 +184,7 @@ func (h *PaymentHandler) FiscalSale(w http.ResponseWriter, r *http.Request) {
 			Discount   int
 			IDsMatch   bool `gorm:"column:ids_match"`
 		}
-		if err := tx.Table(sales).Select("id,pet,cashier_id,cash,card,discount,procedure_ids = ?::jsonb AS ids_match", string(ids)).Where("zip=? AND request_key=?", reg.Zip, key).Scan(&prior).Error; err != nil {
+		if err := tx.Table(sales).Select("id,pet,cashier_id,cash,card,discount,(refund_of IS NULL AND procedure_ids = ?::jsonb) AS ids_match", string(ids)).Where("zip=? AND request_key=?", reg.Zip, key).Scan(&prior).Error; err != nil {
 			return err
 		}
 		if prior.ID != "" {
@@ -181,7 +202,7 @@ func (h *PaymentHandler) FiscalSale(w http.ResponseWriter, r *http.Request) {
 			return errRegister
 		}
 		var count int64
-		if err := tx.Table(sales).Where("zip=? AND state <> 'issued'", reg.Zip).Count(&count).Error; err != nil {
+		if err := tx.Table(sales).Where("zip=? AND (state <> 'issued' OR refund_owner IS NOT NULL)", reg.Zip).Count(&count).Error; err != nil {
 			return err
 		}
 		if count > 0 {
@@ -275,13 +296,13 @@ func (h *PaymentHandler) FiscalPoll(w http.ResponseWriter, r *http.Request) {
 			task.Command = "GetDataKKT"
 			return nil
 		}
-		if err := tx.Table(registers).Where("zip=?", reg.Zip).Updates(map[string]any{"last_seen": time.Now(), "shift": health.SessionState, "fn": health.FnNumber}).Error; err != nil {
+		if err := tx.Table(registers).Where("zip=?", reg.Zip).Updates(map[string]any{"last_seen": time.Now(), "shift": health.SessionState, "fn": health.FnNumber, "refund_agent": poll.Refunds}).Error; err != nil {
 			return err
 		}
 		var job struct {
-			ID, Fn, State string
-			Payload       []byte
-			Cash, Card    int64
+			ID, Fn, State, RefundOf string
+			Payload                 []byte
+			Cash, Card              int64
 		}
 		res := tx.Table(sales).Where("zip=? AND state <> 'issued'", reg.Zip).Scan(&job)
 		if res.Error == nil && job.ID == "" {
@@ -292,7 +313,7 @@ func (h *PaymentHandler) FiscalPoll(w http.ResponseWriter, r *http.Request) {
 		}
 		update := func(values map[string]any) error { return tx.Table(sales).Where("id=?", job.ID).Updates(values).Error }
 		if job.State == "queued" {
-			if health.SessionState != 2 || job.Fn != health.FnNumber {
+			if health.SessionState != 2 || job.Fn != health.FnNumber || (job.RefundOf != "" && !poll.Refunds) {
 				return nil
 			}
 			if err := json.Unmarshal(job.Payload, &task.Sale); err != nil {
@@ -306,7 +327,7 @@ func (h *PaymentHandler) FiscalPoll(w http.ResponseWriter, r *http.Request) {
 			return update(map[string]any{"state": "checking"})
 		}
 		if result := poll.Result; result != nil && result.IdCommand == job.ID {
-			if doc, sign, valid := result.Proof(job.ID, job.Fn, job.Cash, job.Card); valid {
+			if doc, sign, valid := result.Proof(job.ID, job.Fn, job.Cash, job.Card, job.RefundOf != ""); valid {
 				return update(map[string]any{"state": "issued", "document": doc, "signature": sign, "issued_at": time.Now()})
 			}
 			if result.Status == nil || (*result.Status != 1 && *result.Status != 4) {

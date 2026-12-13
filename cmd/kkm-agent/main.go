@@ -76,7 +76,7 @@ func (a agent) runTask(task fiscal.Task) (*fiscal.Result, error) {
 	switch task.Command {
 	case "RegisterCheck":
 		if task.Sale == nil || task.Sale.Device != task.Device || task.Sale.IdCommand != task.IdCommand ||
-			task.Sale.Command != task.Command || task.Sale.PayByProcessing || task.Sale.TypeCheck != 0 || !task.Sale.IsFiscalCheck {
+			task.Sale.Command != task.Command || task.Sale.PayByProcessing || (task.Sale.TypeCheck != 0 && task.Sale.TypeCheck != 1) || !task.Sale.IsFiscalCheck {
 			return nil, errors.New("invalid receipt task")
 		}
 		request = task.Sale
@@ -114,7 +114,7 @@ func main() {
 	a := agent{api: base.JoinPath("api/fiscal/poll").String(), token: token, local: "http://127.0.0.1:5893/Execute",
 		user: os.Getenv("KKM_USER"), password: os.Getenv("KKM_PASSWORD"),
 		client: &http.Client{Timeout: 75 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}
-	var poll fiscal.Poll
+	poll := fiscal.Poll{Refunds: true}
 	for {
 		var task fiscal.Task
 		if err := a.post(true, poll, &task); err != nil {

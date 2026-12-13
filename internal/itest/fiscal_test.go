@@ -2,6 +2,7 @@ package itest
 
 import (
 	"crypto/sha256"
+	"encoding/json"
 	"fmt"
 	"strings"
 	"testing"
@@ -44,7 +45,7 @@ func TestFiscalCheckout(t *testing.T) {
 	}
 	health := fiscal.Health{Device: fiscal.Device{Serial: "device", INN: "1234567890"}, FnNumber: fn, SessionState: 3}
 	poll := func(result *fiscal.Result) fiscal.Task {
-		r := callWithHeader(t, 0, "POST", "/api/fiscal/poll", fiscal.Poll{Health: health, Result: result}, "Authorization", "Bearer "+token)
+		r := callWithHeader(t, 0, "POST", "/api/fiscal/poll", fiscal.Poll{Refunds: true, Health: health, Result: result}, "Authorization", "Bearer "+token)
 		expect(t, r, 200)
 		var task fiscal.Task
 		r.json(t, &task)
@@ -112,6 +113,58 @@ func TestFiscalCheckout(t *testing.T) {
 	expect(t, pay(vetA, "two"), 409)
 	if poll(result).Command != "" {
 		t.Fatal("reissued completed sale")
+	}
+	refund := func(user uint, action, reservation string) resp {
+		return call(t, user, "POST", endpoint+"/refund", map[string]any{"sale": task.IdCommand, "action": action, "reservation": reservation, "returned": action == "confirm"})
+	}
+	reservation := func() string {
+		var summary struct {
+			Receipts []struct{ Reservation string }
+		}
+		must(t, json.Unmarshal([]byte(status(vetA)), &summary))
+		return summary.Receipts[0].Reservation
+	}
+	expect(t, refund(vetA, "reserve", ""), 409)
+	must(t, db.Exec("UPDATE vetapp_private.cashiers SET can_refund=true WHERE zip=?", clinicA).Error)
+	must(t, db.Exec("INSERT INTO vetapp_private.cashiers VALUES (?,?,'Кассир Петров','123456789011',true)", clinicA, vetA2).Error)
+	expect(t, refund(vetB, "reserve", ""), 409)
+	expect(t, refund(vetA, "reserve", ""), 200)
+	hold := reservation()
+	if len(hold) != 40 || hold != reservation() || strings.Contains(status(vetA2), hold) {
+		t.Fatal("invalid reservation access")
+	}
+	expect(t, shift("CloseShift"), 409)
+	expect(t, refund(vetA2, "reserve", ""), 409)
+	expect(t, refund(vetA2, "confirm", hold), 409)
+	expect(t, refund(vetA, "cancel", hold), 200)
+	expect(t, refund(vetA, "reserve", ""), 200)
+	expect(t, refund(vetA, "confirm", hold), 409)
+	hold = reservation()
+	expect(t, refund(vetA, "confirm", hold), 200)
+	expect(t, refund(vetA, "confirm", hold), 200)
+	expect(t, refund(vetA2, "reserve", ""), 409)
+	ret := poll(nil)
+	if ret.Sale == nil || ret.Sale.TypeCheck != 1 || ret.Sale.IdCommand != hold || ret.Sale.PayByProcessing || ret.Sale.Cash != task.Sale.Cash || ret.Sale.ElectronicPayment != task.Sale.ElectronicPayment || ret.Sale.CheckStrings[0] != task.Sale.CheckStrings[0] {
+		t.Fatal("wrong refund receipt")
+	}
+	if next := poll(nil); next.Command != "GetRezult" || next.IdCommand != hold {
+		t.Fatal("repeated refund")
+	}
+	result.IdCommand = hold
+	result.CheckNumber = 4
+	result.QRCode = strings.Replace(result.QRCode, "i=3", "i=4", 1)
+	poll(result)
+	check(`"refund_state":"review"`)
+	result.QRCode = strings.Replace(result.QRCode, "n=1", "n=2", 1)
+	poll(result)
+	check(`"refund_state":"issued"`)
+	check(`"original_document":"3"`)
+	expect(t, refund(vetA, "reserve", ""), 409)
+	expect(t, pay(vetA, "after-refund"), 409)
+	var settled models.Procedure
+	must(t, db.First(&settled, p.ID).Error)
+	if settled.Phone != "1" || settled.Company != "RUB-refunded" {
+		t.Fatal("wrong refunded procedure status")
 	}
 	var count int64
 	must(t, db.Model(&models.Payment{}).Count(&count).Error)

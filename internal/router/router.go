@@ -293,6 +293,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 			r.Get("/fiscal", paymentHandler.FiscalStatus)
 			r.Post("/fiscal", paymentHandler.FiscalSale)
 			r.Post("/fiscal/shift", paymentHandler.FiscalShift)
+			r.Post("/fiscal/refund", paymentHandler.FiscalRefund)
 			r.Get("/daily", paymentHandler.Daily)
 			r.Get("/history", paymentHandler.History)
 		})

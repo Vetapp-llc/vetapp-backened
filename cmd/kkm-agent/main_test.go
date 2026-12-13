@@ -66,7 +66,7 @@ func TestDeviceRoundTrip(t *testing.T) {
 	if err != nil || len(calls) != 4 {
 		t.Fatalf("unexpected calls %v %v", calls, err)
 	}
-	if _, _, ok := result.Proof("once", health.FnNumber, 1000, 250); !ok {
+	if _, _, ok := result.Proof("once", health.FnNumber, 1000, 250, false); !ok {
 		t.Fatal("proof rejected")
 	}
 }

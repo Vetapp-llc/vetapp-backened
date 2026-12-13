@@ -44,7 +44,7 @@ func (h *PaymentHandler) FiscalShift(w http.ResponseWriter, r *http.Request) {
 		if c.Name == "" {
 			return errRegister
 		}
-		res := tx.Exec("INSERT INTO "+shifts+" (id,zip,user_id,action) SELECT gen_random_uuid()::text,?,?,? WHERE NOT EXISTS (SELECT FROM "+sales+" WHERE zip=? AND state <> 'issued') ON CONFLICT DO NOTHING", reg.Zip, claims.UserID, req.Action, reg.Zip)
+		res := tx.Exec("INSERT INTO "+shifts+" (id,zip,user_id,action) SELECT gen_random_uuid()::text,?,?,? WHERE NOT EXISTS (SELECT FROM "+sales+" WHERE zip=? AND (state <> 'issued' OR refund_owner IS NOT NULL)) ON CONFLICT DO NOTHING", reg.Zip, claims.UserID, req.Action, reg.Zip)
 		if res.Error != nil {
 			return res.Error
 		}
