@@ -102,6 +102,13 @@ var personalIDCols = map[string]string{"pets": "uuid", "vaccination": "owner", "
 // testClinicZips are clinic codes whose records stay in the new app.
 var testClinicZips = map[string]bool{"999000999": true}
 
+// clinicCols hold a clinic code, whatever the table calls it.
+var clinicCols = []string{"zip", "vet", "sk"}
+
+// testPersonalIDPrefix marks test owners' personal IDs (no real Georgian
+// personal ID starts with 999).
+const testPersonalIDPrefix = "999"
+
 // testEmails are the QA accounts (see vetapp-mobile/creds.txt).
 var testEmails = map[string]bool{
 	"owner.test@vetapp.ge": true, "vet.test@vetapp.ge": true, "admin.test@vetapp.ge": true,
@@ -668,7 +675,7 @@ func isTestMember(r row) bool {
 		return true
 	case testClinicZips[s("zip")]:
 		return true
-	case strings.HasPrefix(s("last_name"), "999"):
+	case strings.HasPrefix(s("last_name"), testPersonalIDPrefix):
 		return true
 	}
 	return false
@@ -688,11 +695,18 @@ func (ex *exclusions) mark(table string, id int64, reason string) {
 
 // rowExclusion says why a row must stay in the new app, or "".
 func (ex *exclusions) rowExclusion(table string, r row) string {
-	if z, _ := r["zip"].(string); ex.zips[strings.TrimSpace(z)] {
-		return "test clinic " + z
+	// The clinic code is "zip" on most tables, "vet" on pets and "sk" on
+	// procedures, allergies, operations and tests.
+	for _, col := range clinicCols {
+		if z, _ := r[col].(string); ex.zips[strings.TrimSpace(z)] {
+			return "test clinic " + z
+		}
 	}
 	if col, ok := personalIDCols[table]; ok {
-		if p, _ := r[col].(string); ex.personalIDs[strings.TrimSpace(p)] {
+		p, _ := r[col].(string)
+		p = strings.TrimSpace(p)
+		// 999… is the test personal-ID range, with or without an account.
+		if ex.personalIDs[p] || strings.HasPrefix(p, testPersonalIDPrefix) {
 			return "test owner " + p
 		}
 	}
