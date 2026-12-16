@@ -1413,7 +1413,9 @@ func consumeOTP(tx *gorm.DB, id uint) bool {
 // no pet under the ID has a usable phone, or one of them is this phone.
 func phoneOnRecordFor(db *gorm.DB, personalID, phone string) bool {
 	var phones []string
-	db.Raw(`SELECT DISTINCT phone FROM pets WHERE TRIM(uuid) = ? AND TRIM(COALESCE(phone, '')) <> ''`, personalID).Scan(&phones)
+	if err := db.Raw(`SELECT DISTINCT phone FROM pets WHERE TRIM(uuid) IN ? AND TRIM(COALESCE(phone, '')) <> ''`, personalIDForms(personalID)).Scan(&phones).Error; err != nil {
+		return false
+	}
 	usable := false
 	for _, p := range phones {
 		n := normalizePhone(p)

@@ -405,3 +405,42 @@ func isHEIF(head []byte) bool {
 	}
 	return false
 }
+
+// PetFileResponse contains only display metadata. Downloads still require a signed URL.
+type PetFileResponse struct {
+	ID          uint   `json:"id"`
+	ProcedureID uint   `json:"procedureId"`
+	FileName    string `json:"fileName"`
+	Date        string `json:"date"`
+	TPName      string `gorm:"column:tpname" json:"tpname"`
+}
+
+// ListForPet lists attachments across the current clinic's visits.
+// @Summary List patient attachments
+// @Tags procedures
+// @Produce json
+// @Security BearerAuth
+// @Param id path int true "Pet ID"
+// @Param page query int false "Page number"
+// @Param pageSize query int false "Rows per page"
+// @Success 200 {object} PaginatedResponse{data=[]PetFileResponse}
+// @Router /pets/{id}/files [get]
+func (h *ProcedureFileHandler) ListForPet(w http.ResponseWriter, r *http.Request) {
+	clinic, ok := resolveClinic(w, r)
+	if !ok {
+		return
+	}
+	q := h.db.Table("procedure_files AS f").
+		Joins("JOIN vaccination AS v ON v.id = f.procedure_id AND v.uuid = f.pet_id").
+		Where("v.sk = ? AND f.pet_id = ?", clinic, chi.URLParam(r, "id"))
+	page := ParsePageParams(r)
+	var total int64
+	files := []PetFileResponse{}
+	if q.Count(&total).Error != nil || page.Paginate(q).
+		Select("f.id, f.procedure_id, f.file_name, v.date, v.tpname").
+		Order("f.created_at DESC, f.id DESC").Scan(&files).Error != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch patient files"})
+		return
+	}
+	writeJSON(w, http.StatusOK, NewPaginatedResponse(files, total, page))
+}

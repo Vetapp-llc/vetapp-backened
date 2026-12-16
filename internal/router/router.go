@@ -204,6 +204,7 @@ func Setup(db *gorm.DB, authService *services.AuthService, smsService *services.
 			r.Get("/{id}/history", petHandler.History)
 			r.Get("/{id}/certificate", petHandler.Certificate)
 			// Lab results and scans attached by the clinic (vet/upload77.php).
+			r.Get("/{id}/files", clinicFileHandler.ListForPet)
 			r.Get("/{id}/procedures/{procId}/files", clinicFileHandler.List)
 			r.Post("/{id}/procedures/{procId}/files", clinicFileHandler.Upload)
 			r.Get("/{id}/procedures/{procId}/files/{fileId}", clinicFileHandler.Download)

@@ -189,3 +189,39 @@ func TestProcedureCreateRequiresPrice(t *testing.T) {
 	// Free on purpose is fine.
 	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108, "price": "0"}), http.StatusCreated)
 }
+
+func TestPatientTabs(t *testing.T) {
+	reset(t)
+	pet := fmt.Sprint(petA)
+	for _, tp := range []int{1, 2, 22, 222, 116} {
+		insertProc(t, models.Procedure{UUID: pet, SK: clinicA, TP: tp})
+	}
+	for i, p := range []models.Procedure{{UUID: pet, SK: clinicA}, {UUID: pet, SK: clinicB}, {UUID: fmt.Sprint(petB), SK: clinicA}} {
+		p.TP = 116
+		p = insertProc(t, p)
+		must(t, db.Create(&models.ProcedureFile{PetID: p.UUID, ProcedureID: p.ID, FileName: fmt.Sprintf("%d.pdf", i), ObjectKey: fmt.Sprint(i), UploadedBy: vetA}).Error)
+	}
+	r := call(t, vetA, "GET", "/api/pets/"+pet+"/files", nil)
+	expect(t, r, 200)
+	var files struct {
+		Data []struct {
+			FileName    string
+			ProcedureID uint
+		}
+		Total int
+	}
+	r.json(t, &files)
+	if files.Total != 1 || len(files.Data) != 1 || files.Data[0].FileName != "0.pdf" || files.Data[0].ProcedureID == 0 {
+		t.Fatalf("unexpected files %+v", files)
+	}
+	r = call(t, vetA, "GET", "/api/procedures?pet_id="+pet+"&category=lab&pageSize=2", nil)
+	expect(t, r, 200)
+	var labs struct {
+		Total int
+		Data  []models.Procedure
+	}
+	r.json(t, &labs)
+	if labs.Total != 5 || len(labs.Data) != 2 {
+		t.Fatalf("unexpected labs %+v", labs)
+	}
+}

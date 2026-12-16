@@ -3118,6 +3118,66 @@ const docTemplate = `{
                 }
             }
         },
+        "/pets/{id}/files": {
+            "get": {
+                "security": [
+                    {
+                        "BearerAuth": []
+                    }
+                ],
+                "produces": [
+                    "application/json"
+                ],
+                "tags": [
+                    "procedures"
+                ],
+                "summary": "List patient attachments",
+                "parameters": [
+                    {
+                        "type": "integer",
+                        "description": "Pet ID",
+                        "name": "id",
+                        "in": "path",
+                        "required": true
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Page number",
+                        "name": "page",
+                        "in": "query"
+                    },
+                    {
+                        "type": "integer",
+                        "description": "Rows per page",
+                        "name": "pageSize",
+                        "in": "query"
+                    }
+                ],
+                "responses": {
+                    "200": {
+                        "description": "OK",
+                        "schema": {
+                            "allOf": [
+                                {
+                                    "$ref": "#/definitions/internal_handlers.PaginatedResponse"
+                                },
+                                {
+                                    "type": "object",
+                                    "properties": {
+                                        "data": {
+                                            "type": "array",
+                                            "items": {
+                                                "$ref": "#/definitions/internal_handlers.PetFileResponse"
+                                            }
+                                        }
+                                    }
+                                }
+                            ]
+                        }
+                    }
+                }
+            }
+        },
         "/pets/{id}/history": {
             "get": {
                 "security": [
@@ -3587,6 +3647,15 @@ const docTemplate = `{
                         "type": "integer",
                         "description": "Procedure type code",
                         "name": "tp",
+                        "in": "query"
+                    },
+                    {
+                        "enum": [
+                            "lab"
+                        ],
+                        "type": "string",
+                        "description": "Procedure group",
+                        "name": "category",
                         "in": "query"
                     },
                     {
@@ -7068,6 +7137,12 @@ const docTemplate = `{
                 "phone"
             ],
             "properties": {
+                "additionalPhones": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "address": {
                     "description": "The caller's clinic's own card fields and visit summary.",
                     "type": "string"
@@ -7337,6 +7412,26 @@ const docTemplate = `{
                 },
                 "weight": {
                     "description": "Card fields from vetapp_private (migration 035). Weight in kg as a\ndecimal string, \"\" when not recorded. Notes are the caller's\nclinic's own.",
+                    "type": "string"
+                }
+            }
+        },
+        "internal_handlers.PetFileResponse": {
+            "type": "object",
+            "properties": {
+                "date": {
+                    "type": "string"
+                },
+                "fileName": {
+                    "type": "string"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "procedureId": {
+                    "type": "integer"
+                },
+                "tpname": {
                     "type": "string"
                 }
             }
@@ -8265,6 +8360,12 @@ const docTemplate = `{
         "internal_handlers.UpdateOwnerRequest": {
             "type": "object",
             "properties": {
+                "additionalPhones": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "address": {
                     "type": "string"
                 },

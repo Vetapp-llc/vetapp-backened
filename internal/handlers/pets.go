@@ -348,7 +348,34 @@ func (h *PetHandler) Create(w http.ResponseWriter, r *http.Request) {
 		PetStatus: req.PetStatus,
 	}
 
-	if err := h.db.Create(&pet).Error; err != nil {
+	// A new pet must not create a second sign-up number for an existing owner.
+	phoneMismatch := errors.New("use the owner's primary phone number")
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		forms := personalIDForms(pet.UUID)
+		for _, form := range forms {
+			if err := tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('register|' || ?))`, form).Error; err != nil {
+				return err
+			}
+		}
+		var phones []string
+		if err := tx.Model(&models.Pet{}).Where("TRIM(uuid) IN ?", forms).Distinct().Pluck("phone", &phones).Error; err != nil {
+			return err
+		}
+		for _, existing := range phones {
+			if n := normalizePhone(existing); n != "" {
+				if strings.TrimSpace(pet.Phone) != "" && normalizePhone(pet.Phone) != n {
+					return phoneMismatch
+				}
+				pet.Phone = n
+			}
+		}
+		return tx.Create(&pet).Error
+	})
+	if errors.Is(err, phoneMismatch) {
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error(), Code: "primary_phone_required"})
+		return
+	}
+	if err != nil {
 		log.Error("pet_create_failed", "reason", "db_error", "error", err, "name", req.Name, "owner_uuid", req.UUID)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create pet"})
 		return

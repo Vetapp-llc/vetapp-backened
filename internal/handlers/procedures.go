@@ -117,6 +117,7 @@ type EctoOptionsResponse struct {
 // @Param vet_id query string false "Vet member ID"
 // @Param pet_id query string false "Pet ID"
 // @Param tp query int false "Procedure type code"
+// @Param category query string false "Procedure group" Enums(lab)
 // @Param page query int false "Page number (default 1)"
 // @Param pageSize query int false "Rows per page (default 50, max 200)"
 // @Success 200 {object} PaginatedResponse
@@ -148,6 +149,9 @@ func (h *ProcedureHandler) List(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Filter by procedure type
+	if r.URL.Query().Get("category") == "lab" {
+		query = query.Where("tp IN ?", []int{2, 22, 222, 116})
+	}
 	if tp := r.URL.Query().Get("tp"); tp != "" {
 		query = query.Where("tp = ?", tp)
 	}

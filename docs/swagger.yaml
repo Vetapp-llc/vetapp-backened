@@ -1351,6 +1351,10 @@ definitions:
     type: object
   internal_handlers.OwnerWithPets:
     properties:
+      additionalPhones:
+        items:
+          type: string
+        type: array
       address:
         description: The caller's clinic's own card fields and visit summary.
         type: string
@@ -1556,6 +1560,19 @@ definitions:
     - uuid
     - variety
     - vet
+    type: object
+  internal_handlers.PetFileResponse:
+    properties:
+      date:
+        type: string
+      fileName:
+        type: string
+      id:
+        type: integer
+      procedureId:
+        type: integer
+      tpname:
+        type: string
     type: object
   internal_handlers.PetListItem:
     properties:
@@ -2201,6 +2218,10 @@ definitions:
     type: object
   internal_handlers.UpdateOwnerRequest:
     properties:
+      additionalPhones:
+        items:
+          type: string
+        type: array
       address:
         type: string
       discount:
@@ -4442,6 +4463,41 @@ paths:
       summary: Border crossing certificate
       tags:
       - pets
+  /pets/{id}/files:
+    get:
+      parameters:
+      - description: Pet ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Page number
+        in: query
+        name: page
+        type: integer
+      - description: Rows per page
+        in: query
+        name: pageSize
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handlers.PaginatedResponse'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/internal_handlers.PetFileResponse'
+                  type: array
+              type: object
+      security:
+      - BearerAuth: []
+      summary: List patient attachments
+      tags:
+      - procedures
   /pets/{id}/history:
     get:
       parameters:
@@ -4726,6 +4782,12 @@ paths:
         in: query
         name: tp
         type: integer
+      - description: Procedure group
+        enum:
+        - lab
+        in: query
+        name: category
+        type: string
       - description: Page number (default 1)
         in: query
         name: page
