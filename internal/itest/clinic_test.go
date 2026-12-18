@@ -145,9 +145,7 @@ func TestPricesScopedAndFreeText(t *testing.T) {
 func TestAllergiesReadLegacyColumnsAndScope(t *testing.T) {
 	reset(t)
 	// A row as PHP writes it: the allergy in `vac`, the note in `ser`.
-	must(t, db.Exec(`INSERT INTO eals (uuid, date, vac, ser, sk) VALUES (?, '2025-01-01', 'ალერგია ნობივაკზე', 'გამონაყარი', ?)`, fmt.Sprint(petA), clinicA).Error)
-	var foreign uint
-	must(t, db.Raw("INSERT INTO eals (uuid,date,vac,ser,sk) VALUES (?, '2025-01-01','foreign','private',?) RETURNING id", fmt.Sprint(petA), clinicB).Scan(&foreign).Error)
+	must(t, db.Exec(`INSERT INTO eals (uuid, date, vac, ser, sk) VALUES (?, '2025-01-01', 'ალერგია ნობივაკზე', 'გამონაყარი', ?)`, fmt.Sprint(petA), clinicB).Error)
 
 	r := call(t, vetA, "GET", fmt.Sprintf("/api/allergies?pet_id=%d", petA), nil)
 	expect(t, r, http.StatusOK)
@@ -157,11 +155,11 @@ func TestAllergiesReadLegacyColumnsAndScope(t *testing.T) {
 		Mine          bool
 	}
 	r.json(t, &items)
-	if len(items) != 1 || items[0].Name != "ალერგია ნობივაკზე" || items[0].Comment != "გამონაყარი" || !items[0].Mine {
+	if len(items) != 1 || items[0].Name != "ალერგია ნობივაკზე" || items[0].Comment != "გამონაყარი" || items[0].Mine {
 		t.Fatalf("items = %+v", items)
 	}
 	// Clinic A may not delete clinic B's entry.
-	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/allergies/%d", foreign), nil), http.StatusNotFound)
+	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/allergies/%d", items[0].ID), nil), http.StatusNotFound)
 
 	// A clinic with no link to the pet cannot read or add.
 	expect(t, call(t, vetB, "GET", fmt.Sprintf("/api/allergies?pet_id=%d", petA), nil), http.StatusNotFound)

@@ -62,9 +62,6 @@ func LimitBodies(next http.Handler) http.Handler {
 		const jsonLimit = 256 << 10
 		const uploadLimit = 21 << 20
 		limit := int64(jsonLimit)
-		if r.URL.Path == "/api/prices/import" {
-			limit = 3 << 20
-		}
 		if strings.HasPrefix(strings.ToLower(r.Header.Get("Content-Type")), "multipart/form-data") {
 			limit = uploadLimit
 		}

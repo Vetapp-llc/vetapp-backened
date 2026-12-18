@@ -9,7 +9,6 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // ShopHandler handles retail sales endpoints.
@@ -83,7 +82,7 @@ func (h *ShopHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	// Raw column name — the shop table's clinic column is `zip`.
-	query := h.db.Model(&models.Shop{}).Where("zip = ? AND (?='' OR vetapp_branch='' OR vetapp_branch=?)", clinic, branchOf(r), branchOf(r))
+	query := h.db.Model(&models.Shop{}).Where("zip = ?", clinic)
 	if dateFrom := r.URL.Query().Get("date_from"); dateFrom != "" {
 		query = query.Where("date >= ?", dateFrom)
 	}
@@ -186,7 +185,7 @@ func (h *ShopHandler) Create(w http.ResponseWriter, r *http.Request) {
 	// Same "card"/"cash" → Georgian translation as payments; the two
 	// tables share the `pay` vocabulary and the clinic reports union
 	// across them.
-	sale := models.Shop{Branch: branchOf(r),
+	sale := models.Shop{
 		Name:    req.Name,
 		Price:   req.Price,
 		Date:    req.Date,
@@ -218,7 +217,7 @@ func (h *ShopHandler) Create(w http.ResponseWriter, r *http.Request) {
 // @Router /shop/{id} [put]
 func (h *ShopHandler) Update(w http.ResponseWriter, r *http.Request) {
 	var sale models.Shop
-	if err := ownedByCaller(h.db, r, "zip").Where("(?='' OR vetapp_branch='' OR vetapp_branch=?)", branchOf(r), branchOf(r)).Where("id = ?", chi.URLParam(r, "id")).First(&sale).Error; err != nil {
+	if err := ownedByCaller(h.db, r, "zip").Where("id = ?", chi.URLParam(r, "id")).First(&sale).Error; err != nil {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "sale not found"})
 		return
 	}
@@ -292,16 +291,13 @@ func (h *ShopHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 
 	var sale models.Shop
-	if err := ownedByCaller(h.db, r, "zip").Where("(?='' OR vetapp_branch='' OR vetapp_branch=?)", branchOf(r), branchOf(r)).Where("id = ?", id).First(&sale).Error; err != nil {
+	if err := ownedByCaller(h.db, r, "zip").Where("id = ?", id).First(&sale).Error; err != nil {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "sale not found"})
 		return
 	}
 
 	// A sale made from stock returns its units to the product.
 	err := h.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).First(&sale, sale.ID).Error; err != nil {
-			return err
-		}
 		var item models.ShopSaleItem
 		found := tx.Where("shop_id = ?", sale.ID).Limit(1).Find(&item)
 		if found.Error != nil {
@@ -319,10 +315,6 @@ func (h *ShopHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 		return tx.Delete(&sale).Error
 	})
-	if err == gorm.ErrRecordNotFound {
-		writeJSON(w, 404, ErrorResponse{Error: "sale not found"})
-		return
-	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to delete sale"})
 		return

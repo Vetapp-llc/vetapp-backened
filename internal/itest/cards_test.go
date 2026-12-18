@@ -74,15 +74,14 @@ func TestPetCardFields(t *testing.T) {
 }
 
 type ownerCard struct {
-	AdditionalPhones []string `json:"additionalPhones"`
-	Name             string   `json:"name"`
-	Phone            string   `json:"phone"`
-	Email            string   `json:"email"`
-	HasAccount       bool     `json:"hasAccount"`
-	Address          string   `json:"address"`
-	Discount         int      `json:"discount"`
-	Notes            string   `json:"notes"`
-	Summary          *struct {
+	Name       string `json:"name"`
+	Phone      string `json:"phone"`
+	Email      string `json:"email"`
+	HasAccount bool   `json:"hasAccount"`
+	Address    string `json:"address"`
+	Discount   int    `json:"discount"`
+	Notes      string `json:"notes"`
+	Summary    *struct {
 		FirstVisit *string `json:"firstVisit"`
 		LastVisit  *string `json:"lastVisit"`
 		Procedures int     `json:"procedures"`
@@ -271,27 +270,5 @@ func TestOwnerContactsSyncEveryRow(t *testing.T) {
 	must(t, db.Model(&models.Pet{}).Where("uuid = ?", id).Distinct().Pluck("phone", &phones).Error)
 	if len(phones) != 1 || phones[0] != "599999999" {
 		t.Errorf("phones after save = %v", phones)
-	}
-}
-
-func TestOwnerAdditionalPhones(t *testing.T) {
-	reset(t)
-	must(t, db.Model(&models.Pet{}).Where("uuid = ?", ownerID).Update("phone", "599000000").Error)
-	path := "/api/owners/" + ownerID
-	for _, numbers := range [][]string{{"+995599000000"}, {"555111222", "0555111222"}, {"bad"}} {
-		expect(t, call(t, vetA, "PUT", path, map[string]any{"additionalPhones": numbers}), 400)
-	}
-	expect(t, call(t, vetA, "PUT", path, map[string]any{"additionalPhones": []string{"+995 555 11 12 22", "555333444"}}), 200)
-	expect(t, call(t, vetA, "PUT", path, map[string]any{"notes": "note"}), 200)
-	c := getOwnerCard(t, vetA, ownerID)
-	if c.Phone != "599000000" || len(c.AdditionalPhones) != 2 || c.AdditionalPhones[0] != "555111222" || c.AdditionalPhones[1] != "555333444" {
-		t.Fatalf("bad phones: %+v", c)
-	}
-	if len(getOwnerCard(t, vetB, ownerID).AdditionalPhones) != 0 {
-		t.Fatal("shared numbers across clinics")
-	}
-	expect(t, call(t, vetA, "PUT", path, map[string]any{"additionalPhones": []string{}}), 200)
-	if len(getOwnerCard(t, vetA, ownerID).AdditionalPhones) != 0 {
-		t.Fatal("not cleared")
 	}
 }

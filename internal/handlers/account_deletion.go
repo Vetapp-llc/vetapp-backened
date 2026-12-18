@@ -136,7 +136,6 @@ func eraseOwner(tx *gorm.DB, user models.User) error {
 				{`DELETE FROM pet_share_tokens WHERE pet_id::text IN ?`, []any{ids}},
 				{`INSERT INTO vetapp_private.file_deletions (object_key) SELECT object_key FROM procedure_files WHERE uploaded_by = ? OR procedure_id IN (SELECT id FROM vaccination WHERE uuid IN ? AND COALESCE(TRIM(vetname), '') IN ('', '0')) ON CONFLICT DO NOTHING`, []any{user.ID, ids}},
 				{`DELETE FROM procedure_files WHERE uploaded_by = ? OR procedure_id IN (SELECT id FROM vaccination WHERE uuid IN ? AND COALESCE(TRIM(vetname), '') IN ('', '0'))`, []any{user.ID, ids}},
-				{`DELETE FROM vetapp_private.procedure_details WHERE procedure_id IN (SELECT id FROM vaccination WHERE uuid IN ? AND COALESCE(TRIM(vetname), '') IN ('', '0'))`, []any{ids}},
 				{`DELETE FROM vaccination WHERE uuid IN ? AND COALESCE(TRIM(vetname), '') IN ('', '0')`, []any{ids}},
 				{`UPDATE vaccination SET owner = '', ownern = '', pn = '', address = '' WHERE uuid IN ?`, []any{ids}},
 				{`DELETE FROM eals WHERE uuid IN ? AND COALESCE(TRIM(sk), '') IN ('', '0')`, []any{ids}},

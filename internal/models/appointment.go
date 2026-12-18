@@ -14,8 +14,6 @@ package models
 // `Date` therefore maps to date2. It used to map to `date`, which put
 // every appointment on the day it was booked.
 type Appointment struct {
-	Minutes  int    `gorm:"column:vetapp_minutes;default:30" json:"duration"`
-	Branch   string `gorm:"-" json:"branch,omitempty"`
 	ID       uint   `gorm:"primaryKey" json:"id"`
 	UUID     string `json:"uuid"`                           // Pet ID (empty for walk-in bookings)
 	Date     string `gorm:"column:date2" json:"date"`       // Appointment day
