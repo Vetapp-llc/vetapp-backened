@@ -1,8 +1,6 @@
 package handlers
 
 import (
-	"encoding/json"
-	"errors"
 	"net/http"
 	"strings"
 
@@ -29,8 +27,6 @@ func NewStaffHandler(db *gorm.DB, authService *services.AuthService) *StaffHandl
 
 // CreateStaffRequest is the request body for adding a staff member.
 type CreateStaffRequest struct {
-	Surname   string `json:"surname"`
-	Position  string `json:"position"`
 	FirstName string `json:"first_name" validate:"required"`
 	LastName  string `json:"last_name" validate:"required"`
 	Email     string `json:"email" validate:"required,email"`
@@ -40,18 +36,12 @@ type CreateStaffRequest struct {
 
 // StaffResponse is the API response for a staff member.
 type StaffResponse struct {
-	BranchIDs       map[string]uint `json:"branchIds,omitempty"`
-	Permissions     map[string]bool `json:"permissions,omitempty"`
-	Employee        bool            `json:"employee,omitempty"`
-	BlockedBranches []string        `json:"blockedBranches,omitempty"`
-	ActiveBranch    string          `json:"activeBranch,omitempty"`
-	Branches        []string        `json:"branches,omitempty"`
-	ID              uint            `json:"id" validate:"required"`
-	FirstName       string          `json:"first_name" validate:"required"`
-	LastName        string          `json:"last_name" validate:"required"`
-	Email           string          `json:"email" validate:"required"`
-	Phone           string          `json:"phone" validate:"required"`
-	Status          string          `json:"status" validate:"required"`
+	ID        uint   `json:"id" validate:"required"`
+	FirstName string `json:"first_name" validate:"required"`
+	LastName  string `json:"last_name" validate:"required"`
+	Email     string `json:"email" validate:"required"`
+	Phone     string `json:"phone" validate:"required"`
+	Status    string `json:"status" validate:"required"`
 	// owner, admin, or empty for a regular vet (see admin_mode.go).
 	Role string `json:"role,omitempty"`
 }
@@ -82,7 +72,7 @@ func (h *StaffHandler) List(w http.ResponseWriter, r *http.Request) {
 
 	// Removed staff keep their rows (see Delete) but are not listed.
 	var users []models.User
-	if err := h.db.Where("zip = ? AND (group_id = ? OR (group_id=? AND id IN (SELECT vet_id FROM vetapp_private.team WHERE zip=? AND profile->>'employee'='true'))) AND status = ?", clinic, models.RoleVet, models.RoleEmployee, clinic, "T").
+	if err := h.db.Where("zip = ? AND group_id = ? AND status = ?", clinic, models.RoleVet, "T").
 		Order("first_name ASC").Find(&users).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch staff"})
 		return
@@ -95,88 +85,10 @@ func (h *StaffHandler) List(w http.ResponseWriter, r *http.Request) {
 		middleware.RequestLogger(r).Warn("staff_roles_unavailable", "error", err)
 		roles = map[uint]string{}
 	}
-	claims := middleware.GetClaims(r)
-	unlocked, _ := unlockedUntil(h.db, claims.SessionID, claims.UserID)
-	showID := roles[claims.UserID] == clinicRoleOwner && unlocked != nil
-	branches := map[uint][]string{}
-	profiles, err := loadTeam(h.db, clinic, 0)
-	if err != nil {
-		writeJSON(w, 500, ErrorResponse{Error: "failed to read schedules"})
-		return
-	}
-	for _, p := range profiles {
-		for _, s := range p.Shifts {
-			branches[p.VetID] = append(branches[p.VetID], s.Branch)
-		}
-	}
 	items := make([]StaffResponse, len(users))
 	for i, u := range users {
 		items[i] = staffToResponse(u)
-		items[i].Employee = u.GroupID == models.RoleEmployee
 		items[i].Role = roles[u.ID]
-		items[i].Branches = branches[u.ID]
-		if u.ID == claims.UserID {
-			items[i].ActiveBranch = branchOf(r)
-			var locations []struct {
-				ID   uint
-				Code string
-			}
-			if err := h.db.Raw("SELECT id,code FROM vetapp_private.branches WHERE zip=?", clinic).Scan(&locations).Error; err != nil {
-				writeJSON(w, 500, ErrorResponse{Error: "branches unavailable"})
-				return
-			}
-			items[i].BranchIDs = map[string]uint{}
-			for _, location := range locations {
-				items[i].BranchIDs[location.Code] = location.ID
-			}
-			if scope, ok := r.Context().Value(branchKey{}).(branchScope); ok {
-				items[i].Permissions = map[string]bool{}
-				for _, action := range []string{"bookings", "procedures", "expenses", "payments", "sales", "stock"} {
-					items[i].Permissions[action] = scope.Grant.allows(action) && !(scope.Employee && action == "procedures")
-				}
-			}
-			if roles[u.ID] != clinicRoleOwner {
-				o, e := getOperations(h.db, clinic)
-				if e != nil {
-					writeJSON(w, 500, ErrorResponse{Error: "branch rules unavailable"})
-					return
-				}
-				if len(o.Rules) > 0 {
-					var grants map[string]branchGrant
-					for _, profile := range profiles {
-						if profile.VetID == u.ID {
-							grants = profile.Access
-							break
-						}
-					}
-					seen := map[string]bool{}
-					for _, list := range branches {
-						for _, b := range list {
-							if seen[b] {
-								continue
-							}
-							seen[b] = true
-							role := roles[u.ID]
-							if u.GroupID == models.RoleEmployee {
-								role = "employee"
-							}
-							if role == "" {
-								role = "vet"
-							}
-							if grant, ok := grants[b]; ok {
-								role = grant.Role
-							}
-							if !o.allowsAt(r.RemoteAddr, role, b) {
-								items[i].BlockedBranches = append(items[i].BlockedBranches, b)
-							}
-						}
-					}
-				}
-			}
-		}
-		if !showID {
-			items[i].LastName = ""
-		}
 	}
 
 	writeJSON(w, http.StatusOK, items)
@@ -227,30 +139,7 @@ func (h *StaffHandler) Create(w http.ResponseWriter, r *http.Request) {
 		Status:       "T",
 	}
 
-	// Older clients send only a display name. The portal creates the HR profile alongside the account.
-	profile := teamProfile{Name: user.FirstName, Surname: strings.TrimSpace(req.Surname), Position: strings.TrimSpace(req.Position), Phone: user.Phone, Email: user.Email, Personal: user.LastName}
-	withProfile := req.Surname != "" || req.Position != ""
-	if withProfile && !profile.valid() {
-		writeJSON(w, 400, ErrorResponse{Error: "incomplete veterinarian profile"})
-		return
-	}
-	if withProfile {
-		user.FirstName = profile.Name + " " + profile.Surname
-	}
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		if err := tx.Create(&user).Error; err != nil {
-			return err
-		}
-		if !withProfile {
-			return nil
-		}
-		profile.VetID = user.ID
-		data, err := json.Marshal(profile)
-		if err != nil {
-			return err
-		}
-		return tx.Exec("INSERT INTO vetapp_private.team(zip,vet_id,profile) VALUES(?,?,?::jsonb)", user.Zip, user.ID, string(data)).Error
-	}); err != nil {
+	if err := h.db.Create(&user).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create staff member"})
 		return
 	}
@@ -308,9 +197,7 @@ func (h *StaffHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		user.FirstName = strings.TrimSpace(*req.FirstName)
 	}
-	claims := middleware.GetClaims(r)
-	role, _ := clinicRole(h.db, claims.UserID, claims.Zip)
-	if req.LastName != nil && role == clinicRoleOwner {
+	if req.LastName != nil {
 		user.LastName = strings.TrimSpace(*req.LastName)
 	}
 	if req.Phone != nil {
@@ -328,9 +215,6 @@ func (h *StaffHandler) Update(w http.ResponseWriter, r *http.Request) {
 	if err := h.db.Model(&user).Select("first_name", "last_name", "phone", "email").Updates(&user).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update staff member"})
 		return
-	}
-	if role != clinicRoleOwner {
-		user.LastName = ""
 	}
 	writeJSON(w, http.StatusOK, staffToResponse(user))
 }
@@ -362,18 +246,7 @@ func (h *StaffHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	blocked := errors.New("deactivate managed staff through their team profile")
 	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
-		var count int64
-		if err := tx.Raw("SELECT (SELECT count(*) FROM vetapp_private.team WHERE zip=? AND vet_id=?)+(SELECT count(*) FROM vetapp_private.cashiers WHERE zip=? AND user_id=?)", user.Zip, user.ID, user.Zip, user.ID).Scan(&count).Error; err != nil {
-			return err
-		}
-		if count > 0 {
-			return blocked
-		}
-		if err := tx.Exec("DELETE FROM vetapp_private.login_log WHERE zip=? AND member=?", user.Zip, user.ID).Error; err != nil {
-			return err
-		}
 		if err := tx.Model(&user).Updates(map[string]interface{}{
 			"email":  removedEmailPrefix + user.Email,
 			"zip":    removedStaffZip,
@@ -386,10 +259,6 @@ func (h *StaffHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		}
 		return services.RevokeUserSessions(tx, user.ID)
 	})
-	if err == blocked {
-		writeJSON(w, 409, ErrorResponse{Error: blocked.Error()})
-		return
-	}
 	if err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to remove staff member"})
 		return

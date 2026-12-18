@@ -114,12 +114,6 @@ func StartSecurityStateCleanup(ctx context.Context, db *gorm.DB) {
 					slog.Warn("security state cleanup failed", "table", table)
 				}
 			}
-			for _, sql := range []string{"DELETE FROM vetapp_private.login_log WHERE last_seen < now()-interval '90 days'", "DELETE FROM vetapp_private.alerts WHERE due < now()-interval '1 day'",
-				"DELETE FROM vetapp_private.login_failures WHERE until_at <= now()", "DELETE FROM vetapp_private.clinic_recovery WHERE expires <= now()"} {
-				if err := db.WithContext(ctx).Exec(sql).Error; err != nil {
-					slog.Warn("clinic activity cleanup failed")
-				}
-			}
 			select {
 			case <-ctx.Done():
 				return
@@ -135,7 +129,7 @@ func StartSecurityStateCleanup(ctx context.Context, db *gorm.DB) {
 // code but not its name, and the portal shows the clinic by that name.
 // The row itself is not changed.
 func withClinicName(db *gorm.DB, user *models.User) {
-	if (user.GroupID != models.RoleVet && user.GroupID != models.RoleEmployee) || strings.TrimSpace(user.CompanyName) != "" || strings.TrimSpace(user.Zip) == "" {
+	if user.GroupID != models.RoleVet || strings.TrimSpace(user.CompanyName) != "" || strings.TrimSpace(user.Zip) == "" {
 		return
 	}
 	var name string

@@ -315,10 +315,6 @@ func TestRegisterClaimingExistingPetsNeedsTheirPhone(t *testing.T) {
 		return call(t, 0, "POST", "/api/auth/register", map[string]interface{}{"first_name": "x", "last_name": "61001017777",
 			"email": email, "password": "pw", "phone": phone, "otp_id": id, "otp_code": code})
 	}
-	// A secondary contact can receive calls but must never be able to claim the owner.
-	expect(t, call(t, vetA, "PUT", "/api/owners/61001017777", map[string]any{"additionalPhones": []string{"577000002"}}), http.StatusOK)
-	expect(t, call(t, vetA, "POST", "/api/pets", map[string]any{"uuid": "61001017777", "name": "მია", "pet": "cat", "phone": "577000002"}), http.StatusConflict)
-	expect(t, call(t, vetA, "POST", "/api/pets", map[string]any{"uuid": "61001017777", "name": "მია", "pet": "cat", "phone": "+995577000001"}), http.StatusCreated)
 	r := reg("577000002", "thief2@test.ge")
 	if r.Code != http.StatusConflict || errCode(t, r) != "identity_unverified" {
 		t.Fatalf("stranger's phone: %d %s", r.Code, r.Body)

@@ -68,14 +68,15 @@ func (h *AllergyHandler) List(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Clinic records stay within the treating hospital.
+	// Allergies are safety information, so a clinic that may open the pet
+	// sees every clinic's entries (and the owner's), as vet/veals.php did.
 	if !canAccessPet(h.db, r, petID) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
 
 	var allergies []models.Allergy
-	if err := ownedByCaller(h.db, r, "sk").Where("uuid = ?", petID).Order("date DESC, id DESC").Find(&allergies).Error; err != nil {
+	if err := h.db.Where("uuid = ?", petID).Order("date DESC, id DESC").Find(&allergies).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch allergies"})
 		return
 	}

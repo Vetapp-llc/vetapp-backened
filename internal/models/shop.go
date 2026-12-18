@@ -18,7 +18,6 @@ package models
 // There is no staff column — a sale is attributed to the clinic, not
 // to an individual seller.
 type Shop struct {
-	Branch  string `gorm:"column:vetapp_branch" json:"-"`
 	ID      uint   `gorm:"primaryKey" json:"id"`
 	Name    string `json:"name"`                         // Product name
 	Price   string `json:"price"`                        // Sale price

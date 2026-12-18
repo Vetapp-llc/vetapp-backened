@@ -47,7 +47,6 @@ func splitPetNames(s string) []string {
 }
 
 type OwnerWithPets struct {
-	AdditionalPhones []string `json:"additionalPhones"`
 	OwnerItem
 	Pets []PetListItem `json:"pets" validate:"required"`
 	// HasAccount: the owner signed up in the app, so their name and

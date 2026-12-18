@@ -21,7 +21,6 @@ package models
 // There is no vet or owner column on this table — attribution is done
 // via the pet (`uuid`) and the clinic (`zip`).
 type Payment struct {
-	Branch string `gorm:"column:vetapp_branch" json:"-"`
 	ID     uint   `gorm:"primaryKey" json:"id"`
 	UUID   string `json:"uuid"`                     // Pet ID
 	Date   string `json:"date"`                     // Payment date

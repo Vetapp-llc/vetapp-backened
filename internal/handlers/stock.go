@@ -3,7 +3,6 @@ package handlers
 import (
 	"errors"
 	"fmt"
-	"math"
 	"math/big"
 	"net/http"
 	"strings"
@@ -27,17 +26,14 @@ const maxStockQuantity = 1_000_000
 
 // ProductResponse is a product in stock.
 type ProductResponse struct {
-	Serial       string  `json:"serial"`
-	Expiry       string  `json:"expiry"`
-	ID           uint    `json:"id" validate:"required"`
-	Name         string  `json:"name" validate:"required"`
-	ClinicalUnit string  `json:"clinicalUnit"`
-	Quantity     float64 `json:"quantity" validate:"required"`
-	UnitPrice    string  `json:"unitPrice" validate:"required"`
+	ID        uint   `json:"id" validate:"required"`
+	Name      string `json:"name" validate:"required"`
+	Quantity  int    `json:"quantity" validate:"required"`
+	UnitPrice string `json:"unitPrice" validate:"required"`
 }
 
 func productToResponse(p models.ShopProduct) ProductResponse {
-	return ProductResponse{ClinicalUnit: p.ClinicalUnit, Serial: p.Serial, Expiry: p.Expiry, ID: p.ID, Name: p.Name, Quantity: p.Quantity, UnitPrice: trimMoney(p.UnitPrice)}
+	return ProductResponse{ID: p.ID, Name: p.Name, Quantity: p.Quantity, UnitPrice: trimMoney(p.UnitPrice)}
 }
 
 // trimMoney drops the zero cents numeric(12,2) adds: "12.00" → "12".
@@ -51,31 +47,22 @@ func trimMoney(s string) string {
 // ProductRequest creates a product, or (as pointers in
 // UpdateProductRequest) changes one.
 type ProductRequest struct {
-	Serial       string  `json:"serial"`
-	Expiry       string  `json:"expiry"`
-	Name         string  `json:"name" validate:"required"`
-	ClinicalUnit string  `json:"clinicalUnit"`
-	Quantity     float64 `json:"quantity"`
-	UnitPrice    string  `json:"unitPrice" validate:"required"`
+	Name      string `json:"name" validate:"required"`
+	Quantity  int    `json:"quantity"`
+	UnitPrice string `json:"unitPrice" validate:"required"`
 }
 
 // UpdateProductRequest is a partial update; omitted fields keep their value.
 type UpdateProductRequest struct {
-	Serial           *string  `json:"serial"`
-	Expiry           *string  `json:"expiry"`
-	Name             *string  `json:"name"`
-	ClinicalUnit     *string  `json:"clinicalUnit"`
-	ExpectedQuantity *float64 `json:"expectedQuantity"`
-	Quantity         *float64 `json:"quantity"`
-	UnitPrice        *string  `json:"unitPrice"`
+	Name      *string `json:"name"`
+	Quantity  *int    `json:"quantity"`
+	UnitPrice *string `json:"unitPrice"`
 }
 
-func validateProduct(name string, quantity float64, unitPrice string) string {
+func validateProduct(name string, quantity int, unitPrice string) string {
 	switch {
 	case strings.TrimSpace(name) == "":
 		return "name is required"
-	case math.Abs(quantity*1000-math.Round(quantity*1000)) > 0.000001:
-		return "use at most three decimal places"
 	case quantity < 0 || quantity > maxStockQuantity:
 		return "quantity must be between 0 and 1000000"
 	case !isMoney(unitPrice):
@@ -93,7 +80,7 @@ func validateProduct(name string, quantity float64, unitPrice string) string {
 // @Router /shop/products [get]
 func (h *ShopHandler) ListProducts(w http.ResponseWriter, r *http.Request) {
 	var products []models.ShopProduct
-	if err := ownedByCaller(h.db, r, "zip").Where("(?='' OR vetapp_branch='' OR vetapp_branch=?)", branchOf(r), branchOf(r)).Order("name ASC, id ASC").Find(&products).Error; err != nil {
+	if err := ownedByCaller(h.db, r, "zip").Order("name ASC, id ASC").Find(&products).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch stock"})
 		return
 	}
@@ -130,11 +117,7 @@ func (h *ShopHandler) CreateProduct(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "stock belongs to a clinic; this account has no clinic"})
 		return
 	}
-	if len(req.ClinicalUnit) > 80 || len(req.Serial) > 200 || req.Expiry != "" && !isISODate(req.Expiry) {
-		writeJSON(w, 400, ErrorResponse{Error: "invalid stock batch"})
-		return
-	}
-	p := models.ShopProduct{ClinicalUnit: strings.TrimSpace(req.ClinicalUnit), Branch: branchOf(r), Serial: strings.TrimSpace(req.Serial), Expiry: req.Expiry, Zip: claims.Zip, Name: req.Name, Quantity: req.Quantity, UnitPrice: req.UnitPrice}
+	p := models.ShopProduct{Zip: claims.Zip, Name: req.Name, Quantity: req.Quantity, UnitPrice: req.UnitPrice}
 	if err := h.db.Create(&p).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to add product"})
 		return
@@ -156,7 +139,7 @@ func (h *ShopHandler) CreateProduct(w http.ResponseWriter, r *http.Request) {
 // @Router /shop/products/{id} [put]
 func (h *ShopHandler) UpdateProduct(w http.ResponseWriter, r *http.Request) {
 	var p models.ShopProduct
-	if err := ownedByCaller(h.db, r, "zip").Where("(?='' OR vetapp_branch='' OR vetapp_branch=?)", branchOf(r), branchOf(r)).Where("id = ?", chi.URLParam(r, "id")).First(&p).Error; err != nil {
+	if err := ownedByCaller(h.db, r, "zip").Where("id = ?", chi.URLParam(r, "id")).First(&p).Error; err != nil {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "product not found"})
 		return
 	}
@@ -164,10 +147,6 @@ func (h *ShopHandler) UpdateProduct(w http.ResponseWriter, r *http.Request) {
 	if err := decodeAndValidate(r, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
 		return
-	}
-	original := p
-	if req.ClinicalUnit != nil {
-		p.ClinicalUnit = strings.TrimSpace(*req.ClinicalUnit)
 	}
 	if req.Name != nil {
 		p.Name = strings.TrimSpace(*req.Name)
@@ -178,37 +157,11 @@ func (h *ShopHandler) UpdateProduct(w http.ResponseWriter, r *http.Request) {
 	if req.UnitPrice != nil {
 		p.UnitPrice = strings.TrimSpace(*req.UnitPrice)
 	}
-	if req.Serial != nil {
-		p.Serial = strings.TrimSpace(*req.Serial)
-	}
-	if req.Expiry != nil {
-		p.Expiry = *req.Expiry
-	}
-	if len(p.ClinicalUnit) > 80 || len(p.Serial) > 200 || p.Expiry != "" && !isISODate(p.Expiry) {
-		writeJSON(w, 400, ErrorResponse{Error: "invalid stock batch"})
-		return
-	}
 	if msg := validateProduct(p.Name, p.Quantity, p.UnitPrice); msg != "" {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: msg})
 		return
 	}
-	q := h.db.Model(&p).Where("zip=? AND updated_at=?", original.Zip, original.UpdatedAt)
-	fields := []string{"name", "unit_price", "serial", "expiry", "clinical_unit", "updated_at"}
-	if req.Quantity != nil {
-		fields = append(fields, "quantity")
-		if req.ExpectedQuantity != nil {
-			q = q.Where("quantity=?", *req.ExpectedQuantity)
-		}
-	}
-	if p.Name != original.Name || p.Serial != original.Serial || p.Expiry != original.Expiry || p.ClinicalUnit != original.ClinicalUnit {
-		q = q.Where("NOT EXISTS (SELECT 1 FROM vetapp_private.stock_usage WHERE product_id=?)", p.ID)
-	}
-	res := q.Select(fields).Updates(&p)
-	if res.Error == nil && res.RowsAffected == 0 {
-		writeJSON(w, 409, ErrorResponse{Error: "stock changed or batch already used; refresh stock"})
-		return
-	}
-	if res.Error != nil {
+	if err := h.db.Model(&p).Select("name", "quantity", "unit_price", "updated_at").Updates(&p).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update product"})
 		return
 	}
@@ -225,11 +178,7 @@ func (h *ShopHandler) UpdateProduct(w http.ResponseWriter, r *http.Request) {
 // @Failure 404 {object} ErrorResponse
 // @Router /shop/products/{id} [delete]
 func (h *ShopHandler) DeleteProduct(w http.ResponseWriter, r *http.Request) {
-	res := ownedByCaller(h.db, r, "zip").Where("(?='' OR vetapp_branch='' OR vetapp_branch=?)", branchOf(r), branchOf(r)).Where("id = ?", chi.URLParam(r, "id")).Delete(&models.ShopProduct{})
-	if res.Error != nil && strings.Contains(res.Error.Error(), "23503") {
-		writeJSON(w, 409, ErrorResponse{Error: "batch referenced by a treatment"})
-		return
-	}
+	res := ownedByCaller(h.db, r, "zip").Where("id = ?", chi.URLParam(r, "id")).Delete(&models.ShopProduct{})
 	if res.Error != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to delete product"})
 		return
@@ -285,10 +234,10 @@ func (h *ShopHandler) Realize(w http.ResponseWriter, r *http.Request) {
 	err := h.db.Transaction(func(tx *gorm.DB) error {
 		var p models.ShopProduct
 		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-			Where("id = ? AND zip = ? AND (?='' OR vetapp_branch='' OR vetapp_branch=?)", req.ProductID, claims.Zip, branchOf(r), branchOf(r)).First(&p).Error; err != nil {
+			Where("id = ? AND zip = ?", req.ProductID, claims.Zip).First(&p).Error; err != nil {
 			return err
 		}
-		if p.Quantity < float64(req.Quantity) {
+		if p.Quantity < req.Quantity {
 			return errOutOfStock
 		}
 		unit, ok := new(big.Rat).SetString(p.UnitPrice)
@@ -300,7 +249,7 @@ func (h *ShopHandler) Realize(w http.ResponseWriter, r *http.Request) {
 		if c := strings.TrimSpace(req.Comment); c != "" {
 			comment += " · " + c
 		}
-		sale = models.Shop{Branch: branchOf(r),
+		sale = models.Shop{
 			Name:    p.Name,
 			Price:   trimMoney(total.FloatString(2)),
 			Date:    req.Date,

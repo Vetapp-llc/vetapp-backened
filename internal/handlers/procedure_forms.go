@@ -25,9 +25,7 @@ import (
 type FormField struct {
 	Column string `json:"column" validate:"required"`
 	Label  string `json:"label" validate:"required"`
-	// Kind: text | textarea | select | result (positive/negative) | date
-	// | money | quantity (a number plus one of Units, saved as quantity
-	// and unit)
+	// Kind: text | textarea | select | result (positive/negative) | date | money
 	Kind  string `json:"kind" validate:"required"`
 	Group string `json:"group,omitempty"` // panel heading for grouped test results
 	// Options for a select. With DependsOn set, OptionsBy holds one list
@@ -36,11 +34,6 @@ type FormField struct {
 	DependsOn string              `json:"depends_on,omitempty"`
 	OptionsBy map[string][]string `json:"options_by,omitempty"`
 	Required  bool                `json:"required,omitempty"`
-	// Units for a quantity field.
-	Units []string `json:"units,omitempty"`
-	// Presets for a date field: quick picks counted from the procedure
-	// date — "21d", "3m", "1y" (days, months, years).
-	Presets []string `json:"presets,omitempty"`
 }
 
 // ProcedureForm is the form for one procedure type and species.
@@ -71,40 +64,7 @@ var (
 	fKoment   = FormField{Column: "koment", Label: "შენიშვნა (ვეტ)", Kind: "textarea"}
 	fDani     = FormField{Column: "dani", Label: "დანიშნულება", Kind: "textarea"}
 	fSerial   = FormField{Column: "ser", Label: "სერია", Kind: "text"}
-	fExpiry   = FormField{Column: "expiry", Label: "ვარგისიანობის ვადა", Kind: "date"}
 )
-
-func fQuantity(tp int) FormField {
-	return FormField{Column: "quantity", Label: "რაოდენობა", Kind: "quantity", Units: procedureUnits[tp]}
-}
-
-// nextVisit is the next-visit date with the quick periods each kind of
-// treatment is repeated after (the clinic's own requirements):
-//   - vaccines: 21 / 28 days (primary course), 1 / 3 years (boosters)
-//   - dehelminization: 10 / 14 days (repeat dose), 30 / 90 days
-//   - ectoparasites: 28 / 30 days (drops, monthly tablets), 84 days
-//     (three-month tablets), 6 / 8 months (collars)
-func nextVisit(required bool, presets ...string) FormField {
-	f := fNextDate
-	f.Required, f.Presets = required, presets
-	return f
-}
-
-var (
-	vaccinePresets = []string{"21d", "28d", "1y", "3y"}
-	dehelPresets   = []string{"10d", "14d", "30d", "90d"}
-	ectoPresets    = []string{"28d", "30d", "84d", "6m", "8m"}
-)
-
-// vaccineTail ends every vaccination form: the serial number and next
-// visit are required on vaccines.
-func vaccineTail() []FormField {
-	ser := fSerial
-	ser.Required = true
-	comment := fComment
-	comment.Required = true
-	return []FormField{ser, fExpiry, fQuantity(1), comment, fPrice, nextVisit(true, vaccinePresets...)}
-}
 
 func result(col, label, group string) FormField {
 	return FormField{Column: col, Label: label, Kind: "result", Group: group}
@@ -122,7 +82,7 @@ var rabiesBrands = []string{"Nobivac Rabies", "Biocan R", "Rabisin", "Defensor 3
 
 var procedureForms = []ProcedureForm{
 	// ---- vaccination (tp 1) ----
-	{TP: 1, Name: "ვაქცინაცია", Species: "dog", Fields: append([]FormField{
+	{TP: 1, Name: "ვაქცინაცია", Species: "dog", Fields: []FormField{
 		{Column: "vac", Label: "ვაქცინის ტიპი", Kind: "select", Required: true,
 			Options: []string{vacTypeComplex, vacTypeRabies, vacTypeKennel, vacTypeAntifungal}},
 		{Column: "vacn", Label: "პრეპარატი", Kind: "select", Required: true, DependsOn: "vac", OptionsBy: map[string][]string{
@@ -133,8 +93,9 @@ var procedureForms = []ProcedureForm{
 			vacTypeKennel:     {"Nobivac KC"},
 			vacTypeAntifungal: {"Biocan M plus", "Vacderm ", "Polivak-TM"},
 		}},
-	}, vaccineTail()...)},
-	{TP: 1, Name: "ვაქცინაცია", Species: "cat", Fields: append([]FormField{
+		fSerial, fComment, fPrice, fNextDate,
+	}},
+	{TP: 1, Name: "ვაქცინაცია", Species: "cat", Fields: []FormField{
 		{Column: "vac", Label: "ვაქცინის ტიპი", Kind: "select", Required: true,
 			Options: []string{vacTypeComplex, vacTypeRabies, vacTypeAntifungal}},
 		{Column: "vacn", Label: "პრეპარატი", Kind: "select", Required: true, DependsOn: "vac", OptionsBy: map[string][]string{
@@ -142,10 +103,12 @@ var procedureForms = []ProcedureForm{
 			vacTypeRabies:     rabiesBrands,
 			vacTypeAntifungal: {"Biocan M plus", "Vacderm", "Polivak-TM"},
 		}},
-	}, vaccineTail()...)},
-	{TP: 1, Name: "ვაქცინაცია", Species: "other", Fields: append([]FormField{
+		fSerial, fComment, fPrice, fNextDate,
+	}},
+	{TP: 1, Name: "ვაქცინაცია", Species: "other", Fields: []FormField{
 		{Column: "vac", Label: "ვაქცინის დასახელება", Kind: "text", Required: true},
-	}, vaccineTail()...)},
+		fSerial, fComment, fPrice, fNextDate,
+	}},
 
 	// ---- tests (tp 2 dog, 22 cat, 222 other) ----
 	{TP: 2, Name: "ტესტი", Species: "dog", Fields: []FormField{
@@ -192,8 +155,7 @@ var procedureForms = []ProcedureForm{
 	{TP: 12, Name: "დეჰელმინთიზაცია", Species: "dog", Fields: dehelFields()},
 	{TP: 12, Name: "დეჰელმინთიზაცია", Species: "cat", Fields: dehelFields()},
 	{TP: 12, Name: "დეჰელმინთიზაცია", Species: "other", Fields: []FormField{
-		{Column: "vac", Label: "პრეპარატი", Kind: "text", Required: true},
-		fExpiry, fQuantity(12), fComment, fPrice, nextVisit(false, dehelPresets...),
+		{Column: "vac", Label: "პრეპარატი", Kind: "text", Required: true}, fComment, fPrice, fNextDate,
 	}},
 
 	// ---- ectoparasite prevention (tp 11) ----
@@ -210,8 +172,7 @@ var procedureForms = []ProcedureForm{
 		[]string{"Frontline", "Bloxnet", "Chistotel", "Insektol", "Solpreme", otherOption},
 	)},
 	{TP: 11, Name: "ექტოპარაზიტების პრევენცია", Species: "other", Fields: []FormField{
-		{Column: "vac", Label: "პრეპარატი", Kind: "text", Required: true},
-		fExpiry, fQuantity(11), fComment, fPrice, nextVisit(false, ectoPresets...),
+		{Column: "vac", Label: "პრეპარატი", Kind: "text", Required: true}, fComment, fPrice, fNextDate,
 	}},
 
 	// ---- single-form procedures ----
@@ -220,10 +181,9 @@ var procedureForms = []ProcedureForm{
 		fComment, fDani, fPrice,
 	}},
 	{TP: 115, Name: "მიკროჩიპი", Fields: []FormField{
-		{Column: "chip", Label: "მიკროჩიპის ნომერი", Kind: "text", Required: true},
-		{Column: "vac2", Label: "ჩიპის განთავსების ადგილი", Kind: "text"}, fPrice,
+		{Column: "chip", Label: "ჩიპის ნომერი", Kind: "text", Required: true}, fPrice,
 	}},
-	{TP: 116, Name: "ლაბორატორია", Fields: []FormField{fComment, fDani, fPrice}},
+	{TP: 116, Name: "ლაბორატორია", Fields: []FormField{fComment, fPrice}},
 }
 
 func dehelFields() []FormField {
@@ -231,7 +191,7 @@ func dehelFields() []FormField {
 		{Column: "deh", Label: "პრეპარატი", Kind: "select",
 			Options: []string{"Drontal", "Caniverm", "Brovanol", "Cestal Plus", "Caniquantel Plus", otherOption}},
 		{Column: "vac", Label: "პრეპარატის დასახელება", Kind: "text"},
-		fExpiry, fQuantity(12), fComment, fPrice, nextVisit(false, dehelPresets...),
+		fComment, fPrice, fNextDate,
 	}
 }
 
@@ -247,7 +207,7 @@ func ectoFields(drops, pills, collars, sprays []string) []FormField {
 		{Column: "vac4", Label: "პრეპარატის დასახელება", Kind: "text", Group: "საყელო"},
 		{Column: "vac7", Label: "ანტიპარაზიტული სპრეი", Kind: "select", Group: "სპრეი", Options: sprays},
 		{Column: "vac6", Label: "პრეპარატის დასახელება", Kind: "text", Group: "სპრეი"},
-		fExpiry, fQuantity(11), fComment, fPrice, nextVisit(false, ectoPresets...),
+		fComment, fPrice, fNextDate,
 	}
 }
 

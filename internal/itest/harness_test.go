@@ -111,7 +111,6 @@ func TestMain(m *testing.M) {
 	smsGateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		smsMu.Lock()
 		smsSent = append(smsSent, r.URL.Query().Get("destination"))
-		lastSMS.Store(r.URL.Query().Get("content"))
 		smsMu.Unlock()
 		w.Write([]byte(`{"Success":true,"Message":"ok"}`))
 	}))
@@ -124,7 +123,7 @@ func TestMain(m *testing.M) {
 		IPayURL: "http://127.0.0.1:9", PaymentProvider: "ipay", BaseURL: "http://localhost",
 	}
 	auth = services.NewAuthService(cfg)
-	r := router.Setup(db, auth, services.NewSMSService(cfg), testMailer{},
+	r := router.Setup(db, auth, services.NewSMSService(cfg), services.NewEmailService(cfg),
 		services.NewIPayService(cfg), services.NewBOGService(cfg), services.NewStorageService(cfg),
 		cfg.PaymentProvider, cfg.BaseURL, cfg.BaseURL)
 	srv = httptest.NewServer(r)
@@ -141,9 +140,9 @@ func reset(t *testing.T) {
 	smsMu.Unlock()
 	adminModeOn.Clear()
 	db.Exec(`DELETE FROM sms_runs`)
-	must(t, db.Exec(`TRUNCATE vetapp_private.staff_pins,vetapp_private.login_failures,vetapp_private.clinic_applications,vetapp_private.clinic_recovery,vetapp_private.account_deletion_requests, vetapp_private.auth_sessions, vetapp_private.request_limits, vetapp_private.apple_purchase_accounts,
+	must(t, db.Exec(`TRUNCATE vetapp_private.account_deletion_requests, vetapp_private.auth_sessions, vetapp_private.request_limits, vetapp_private.apple_purchase_accounts,
 		vetapp_private.pet_profiles, vetapp_private.clinic_pet_notes, vetapp_private.clinic_owner_profiles,
-		vetapp_private.expenses, vetapp_private.admin_unlocks, vetapp_private.clinic_admins, vetapp_private.credentials, vetapp_private.booking_branch, vetapp_private.alerts, vetapp_private.login_log, vetapp_private.operations, vetapp_private.branch_grants, vetapp_private.branches, vetapp_private.team, vetapp_private.visit_lines, vetapp_private.catalog, vetapp_private.templates, vetapp_private.procedure_details, vetapp_private.collections, vetapp_private.visit_completion, vetapp_private.visit_start, vetapp_private.stock_usage RESTART IDENTITY`).Error)
+		vetapp_private.admin_unlocks, vetapp_private.clinic_admins RESTART IDENTITY`).Error)
 	must(t, db.Exec(`TRUNCATE app_changes, idempotency_keys, memberlogin_members, pets, vaccination, paymethod, shop, prices,
 		eals, alergy, operationdate, homepro, pro, procedure_files, payments_ipay, analysefile, otp_codes, pet_share_tokens, shop_products, shop_sale_items,
 		owner_hidden_pets, pet_transfers, home_procedure_schedules, pet_trials, pet_transfer_requests, owner_push_devices RESTART IDENTITY CASCADE`).Error)
@@ -223,11 +222,6 @@ func call(t *testing.T, as uint, method, path string, body interface{}) resp {
 // callWithHeader is call with one extra request header.
 func callWithHeader(t *testing.T, as uint, method, path string, body interface{}, hk, hv string) resp {
 	t.Helper()
-	return callWithHeaders(t, as, method, path, body, map[string]string{hk: hv})
-}
-
-func callWithHeaders(t *testing.T, as uint, method, path string, body interface{}, headers map[string]string) resp {
-	t.Helper()
 	var rd io.Reader
 	if body != nil {
 		b, err := json.Marshal(body)
@@ -237,10 +231,8 @@ func callWithHeaders(t *testing.T, as uint, method, path string, body interface{
 	req, err := http.NewRequest(method, srv.URL+path, rd)
 	must(t, err)
 	req.Header.Set("Content-Type", "application/json")
-	for hk, hv := range headers {
-		if hk != "" {
-			req.Header.Set(hk, hv)
-		}
+	if hk != "" {
+		req.Header.Set(hk, hv)
 	}
 	if as != 0 {
 		req.Header.Set("Authorization", "Bearer "+token(t, as))

@@ -49,9 +49,6 @@ func NewClinicProcedureFileHandler(db *gorm.DB, storage *services.StorageService
 // both modes, so a file can never be attached to a record the caller
 // cannot see.
 func (h *ProcedureFileHandler) allowed(r *http.Request, petID, procID string) bool {
-	return h.checkProcedure(r, petID, procID, false)
-}
-func (h *ProcedureFileHandler) checkProcedure(r *http.Request, petID, procID string, fileWrite bool) bool {
 	if petID == "" || procID == "" {
 		return false
 	}
@@ -60,15 +57,11 @@ func (h *ProcedureFileHandler) checkProcedure(r *http.Request, petID, procID str
 			return false
 		}
 		var n int64
-		q := h.db.Model(&models.Procedure{}).Where("id = ? AND uuid = ?", procID, petID)
-		if fileWrite {
-			q = q.Where("sk='' AND vetname IN ('','0')")
-		}
-		q.Count(&n)
+		h.db.Model(&models.Procedure{}).Where("id = ? AND uuid = ?", procID, petID).Count(&n)
 		return n > 0
 	}
 	var n int64
-	clinicalAccess(ownedByCaller(h.db.Model(&models.Procedure{}), r, "sk"), r).
+	ownedByCaller(h.db.Model(&models.Procedure{}), r, "sk").
 		Where("id = ? AND uuid = ?", procID, petID).Count(&n)
 	return n > 0
 }
@@ -173,36 +166,97 @@ func (h *ProcedureFileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		})
 		return
 	}
-	if !h.checkProcedure(r, petID, chi.URLParam(r, "procId"), true) {
+	if !h.allowed(r, petID, chi.URLParam(r, "procId")) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
 
-	objectKey, filename, sniffed, size, ok := h.uploadChecked(w, r, petID)
-	if !ok {
+	// Bound the request body before parsing so an oversized upload is
+	// rejected without buffering it all first.
+	r.Body = http.MaxBytesReader(w, r.Body, services.MaxUploadBytes+(1<<20))
+	if err := r.ParseMultipartForm(8 << 20); err != nil {
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{
+			Error: "file too large or malformed upload",
+		})
 		return
 	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "missing 'file' field"})
+		return
+	}
+	defer file.Close()
+
+	if header.Size > services.MaxUploadBytes {
+		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{
+			Error: "file exceeds the maximum size",
+		})
+		return
+	}
+
+	// Trust the sniffed type over the client-declared one: Content-Type
+	// in a multipart part is attacker-controlled, so validating it alone
+	// would let a renamed executable through.
+	head := make([]byte, 512)
+	n, _ := io.ReadFull(file, head)
+	head = head[:n]
+	sniffed := http.DetectContentType(head)
+	// DetectContentType appends charset for text types; compare the base.
+	if i := strings.IndexByte(sniffed, ';'); i >= 0 {
+		sniffed = strings.TrimSpace(sniffed[:i])
+	}
+	if sniffed == "application/octet-stream" && isHEIF(head) {
+		sniffed = "image/heic"
+	}
+	if !services.IsAllowedContentType(sniffed) {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{
+			Error: "unsupported file type; allowed: " + services.AllowedContentTypeList(),
+		})
+		return
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not read file"})
+		return
+	}
+
+	if err := h.storage.ScanUpload(r.Context(), file); err != nil {
+		if errors.Is(err, services.ErrUnsafeUpload) {
+			writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{Error: "attachment failed safety scan"})
+		} else {
+			writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "attachment scanner unavailable"})
+		}
+		return
+	}
+	if _, err := file.Seek(0, io.SeekStart); err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not read file"})
+		return
+	}
+
+	objectKey, err := services.ObjectKey(petID, header.Filename)
+	if err != nil {
+		log.Error("procedure_file_key_failed", "error", err)
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not store file"})
+		return
+	}
+
+	if err := h.storage.Upload(objectKey, sniffed, file); err != nil {
+		log.Error("procedure_file_upload_failed", "pet_id", petID, "error", err)
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not store file"})
+		return
+	}
+
 	procIDNum, _ := strconv.ParseUint(procID, 10, 64)
 	rec := models.ProcedureFile{
 		ProcedureID: uint(procIDNum),
 		PetID:       petID,
 		ObjectKey:   objectKey,
-		FileName:    filename,
+		FileName:    sanitizeFileName(header.Filename),
 		ContentType: sniffed,
-		SizeBytes:   size,
+		SizeBytes:   header.Size,
 		UploadedBy:  claims.UserID,
 	}
-	if err := h.db.Transaction(func(tx *gorm.DB) error {
-		// A delete may have completed while storage accepted the file.
-		var id uint
-		if err := tx.Raw("SELECT id FROM vaccination WHERE id = ? AND uuid = ? FOR KEY SHARE", rec.ProcedureID, rec.PetID).Scan(&id).Error; err != nil {
-			return err
-		}
-		if id == 0 {
-			return gorm.ErrRecordNotFound
-		}
-		return tx.Create(&rec).Error
-	}); err != nil {
+	if err := h.db.Create(&rec).Error; err != nil {
 		// The object is already stored; drop it so we don't leave an
 		// unreferenced blob behind.
 		if delErr := h.storage.Delete(objectKey); delErr != nil {
@@ -213,7 +267,7 @@ func (h *ProcedureFileHandler) Upload(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log.Info("procedure_file_uploaded", "file_id", rec.ID, "pet_id", petID, "size", size)
+	log.Info("procedure_file_uploaded", "file_id", rec.ID, "pet_id", petID, "size", header.Size)
 	writeJSON(w, http.StatusCreated, fileToResponse(rec))
 }
 
@@ -287,7 +341,7 @@ func (h *ProcedureFileHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	petID := chi.URLParam(r, "id")
 	fileID := chi.URLParam(r, "fileId")
 
-	if !h.checkProcedure(r, petID, chi.URLParam(r, "procId"), true) {
+	if !h.allowed(r, petID, chi.URLParam(r, "procId")) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
@@ -298,10 +352,6 @@ func (h *ProcedureFileHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if !h.clinic && rec.UploadedBy != middleware.GetClaims(r).UserID {
-		writeJSON(w, 404, ErrorResponse{Error: "file not found"})
-		return
-	}
 	if err := h.db.Delete(&rec).Error; err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not delete file"})
 		return
@@ -354,151 +404,4 @@ func isHEIF(head []byte) bool {
 		return true
 	}
 	return false
-}
-
-// PetFileResponse contains only display metadata. Downloads still require a signed URL.
-type PetFileResponse struct {
-	ID          uint   `json:"id"`
-	ProcedureID uint   `json:"procedureId"`
-	FileName    string `json:"fileName"`
-	Date        string `json:"date"`
-	TPName      string `gorm:"column:tpname" json:"tpname"`
-}
-
-// ListForPet lists attachments across the current clinic's visits.
-// @Summary List patient attachments
-// @Tags procedures
-// @Produce json
-// @Security BearerAuth
-// @Param id path int true "Pet ID"
-// @Param page query int false "Page number"
-// @Param pageSize query int false "Rows per page"
-// @Success 200 {object} PaginatedResponse{data=[]PetFileResponse}
-// @Router /pets/{id}/files [get]
-func (h *ProcedureFileHandler) ListForPet(w http.ResponseWriter, r *http.Request) {
-	clinic, ok := resolveClinic(w, r)
-	if !ok {
-		return
-	}
-	q := h.db.Table("procedure_files AS f").
-		Joins("JOIN vaccination AS v ON v.id = f.procedure_id AND v.uuid = f.pet_id").
-		Where("v.sk = ? AND f.pet_id = ?", clinic, chi.URLParam(r, "id"))
-	page := ParsePageParams(r)
-	var total int64
-	files := []PetFileResponse{}
-	if q.Count(&total).Error != nil || page.Paginate(q).
-		Select("f.id, f.procedure_id, f.file_name, v.date, v.tpname").
-		Order("f.created_at DESC, f.id DESC").Scan(&files).Error != nil {
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch patient files"})
-		return
-	}
-	writeJSON(w, http.StatusOK, NewPaginatedResponse(files, total, page))
-}
-
-func removeProcedureData(tx *gorm.DB, id uint) error {
-	if err := tx.Exec("INSERT INTO vetapp_private.file_deletions (object_key) SELECT object_key FROM procedure_files WHERE procedure_id = ? ON CONFLICT DO NOTHING", id).Error; err != nil {
-		return err
-	}
-	if err := tx.Where("procedure_id = ?", id).Delete(&models.ProcedureFile{}).Error; err != nil {
-		return err
-	}
-	// App-only rows keyed by the procedure (no foreign keys: vaccination is synced).
-	for _, q := range []string{
-		"DELETE FROM vetapp_private.visit_lines WHERE procedure_id = ?",
-		"DELETE FROM vetapp_private.visit_completion WHERE procedure_id = ?",
-	} {
-		if err := tx.Exec(q, id).Error; err != nil {
-			return err
-		}
-	}
-	return saveProcedureDetails(tx, id, procedureDetails{})
-}
-
-func (h *ProcedureFileHandler) uploadChecked(w http.ResponseWriter, r *http.Request, petID string) (string, string, string, int64, bool) {
-	log := middleware.RequestLogger(r)
-	// Bound the request body before parsing so an oversized upload is
-	// rejected without buffering it all first.
-	r.Body = http.MaxBytesReader(w, r.Body, services.MaxUploadBytes+(1<<20))
-	if err := r.ParseMultipartForm(8 << 20); err != nil {
-		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{
-			Error: "file too large or malformed upload",
-		})
-		return "", "", "", 0, false
-	}
-
-	file, header, err := r.FormFile("file")
-	if err != nil {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "missing 'file' field"})
-		return "", "", "", 0, false
-	}
-	defer file.Close()
-
-	if header.Size > services.MaxUploadBytes {
-		writeJSON(w, http.StatusRequestEntityTooLarge, ErrorResponse{
-			Error: "file exceeds the maximum size",
-		})
-		return "", "", "", 0, false
-	}
-
-	// Trust the sniffed type over the client-declared one: Content-Type
-	// in a multipart part is attacker-controlled, so validating it alone
-	// would let a renamed executable through.
-	head := make([]byte, 512)
-	n, _ := io.ReadFull(file, head)
-	head = head[:n]
-	sniffed := http.DetectContentType(head)
-	// DetectContentType appends charset for text types; compare the base.
-	if i := strings.IndexByte(sniffed, ';'); i >= 0 {
-		sniffed = strings.TrimSpace(sniffed[:i])
-	}
-	if sniffed == "application/octet-stream" && isHEIF(head) {
-		sniffed = "image/heic"
-	}
-	if !services.IsAllowedContentType(sniffed) {
-		writeJSON(w, http.StatusBadRequest, ErrorResponse{
-			Error: "unsupported file type; allowed: " + services.AllowedContentTypeList(),
-		})
-		return "", "", "", 0, false
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not read file"})
-		return "", "", "", 0, false
-	}
-
-	if err := h.storage.ScanUpload(r.Context(), file); err != nil {
-		if errors.Is(err, services.ErrUnsafeUpload) {
-			writeJSON(w, http.StatusUnprocessableEntity, ErrorResponse{Error: "attachment failed safety scan"})
-		} else {
-			writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "attachment scanner unavailable"})
-		}
-		return "", "", "", 0, false
-	}
-	if _, err := file.Seek(0, io.SeekStart); err != nil {
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not read file"})
-		return "", "", "", 0, false
-	}
-
-	objectKey, err := services.ObjectKey(petID, header.Filename)
-	if err != nil {
-		log.Error("procedure_file_key_failed", "error", err)
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not store file"})
-		return "", "", "", 0, false
-	}
-
-	if err := h.storage.Upload(objectKey, sniffed, file); err != nil {
-		log.Error("procedure_file_upload_failed", "pet_id", petID, "error", err)
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not store file"})
-		return "", "", "", 0, false
-	}
-
-	return objectKey, sanitizeFileName(header.Filename), sniffed, header.Size, true
-}
-
-// Check before creating an unpaid laboratory record for a file-only report.
-func (h *ProcedureFileHandler) Availability(w http.ResponseWriter, r *http.Request) {
-	if !h.storage.Enabled() {
-		writeJSON(w, 503, ErrorResponse{Error: "file storage is not configured"})
-		return
-	}
-	writeJSON(w, 200, MessageResponse{Message: "ok"})
 }
