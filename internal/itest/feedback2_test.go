@@ -141,7 +141,7 @@ func TestStockRealizeAndReturn(t *testing.T) {
 	var got models.ShopProduct
 	must(t, db.First(&got, p.ID).Error)
 	if got.Quantity != 4 {
-		t.Fatalf("stock after sale = %d, want 4", got.Quantity)
+		t.Fatalf("stock after sale = %v, want 4", got.Quantity)
 	}
 	// More than in stock: refused, nothing changes.
 	expect(t, call(t, vetA, "POST", "/api/shop/realize", map[string]interface{}{"productId": p.ID, "quantity": 5, "date": "2026-10-20"}), http.StatusConflict)
@@ -166,7 +166,7 @@ func TestStockRealizeAndReturn(t *testing.T) {
 	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/shop/%d", sale.ID), nil), http.StatusOK)
 	must(t, db.First(&got, p.ID).Error)
 	if got.Quantity != 7 {
-		t.Fatalf("stock after deleting the sale = %d, want 7", got.Quantity)
+		t.Fatalf("stock after deleting the sale = %v, want 7", got.Quantity)
 	}
 	expect(t, call(t, vetB, "DELETE", fmt.Sprintf("/api/shop/products/%d", p.ID), nil), http.StatusNotFound)
 	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/shop/products/%d", p.ID), nil), http.StatusOK)

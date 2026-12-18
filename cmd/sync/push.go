@@ -1156,6 +1156,26 @@ func (p *pusher) buildPlan() error {
 				continue
 			}
 			if t == "memberlogin_members" {
+				switch g, _ := r["group_id"].(string); strings.TrimSpace(g) {
+				case "5":
+					// Reception employees exist only in the new app: the old
+					// site has no such role (and they have no PHP password).
+					p.ex.mark(t, id, "app-only employee")
+					p.st(t).Excluded++
+					continue
+				case "2":
+					// An approved clinic gets its PHP password on first login
+					// (the password column is never pushed later): wait for it.
+					var pw []byte
+					if err := p.pg.QueryRow(`SELECT password FROM memberlogin_members WHERE id = $1`, id).Scan(&pw); err != nil {
+						return fmt.Errorf("%s %d: %w", t, id, err)
+					}
+					if len(pw) == 0 {
+						p.st(t).Skipped++
+						log.Printf("  skip %s %d this run: clinic account has not signed in yet", t, id)
+						continue
+					}
+				}
 				if dup := p.existingAccount(r); dup != "" {
 					p.conflict(t, id, 0, "not copied: PHP already has an account with this "+dup+" — merge them by hand")
 					continue

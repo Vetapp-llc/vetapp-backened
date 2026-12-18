@@ -99,14 +99,16 @@ func (h *OwnerPortalHandler) findTransferRecipient(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "personal_id is required"})
 		return u, false
 	}
-	if target == callerID {
+	if strings.EqualFold(target, callerID) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "cannot transfer to yourself", Code: codeTransferToSelf})
 		return u, false
 	}
+	var candidates []models.User
 	err := h.db.WithContext(r.Context()).Select("id", "first_name", "last_name").
-		Where("TRIM(last_name) = ? AND group_id = ? AND status = ?", target, models.RoleOwner, "T").
-		Order("last_login DESC NULLS LAST, id DESC").Take(&u).Error
-	if errors.Is(err, gorm.ErrRecordNotFound) {
+		Where("LOWER(TRIM(last_name)) = LOWER(?) AND group_id = ? AND status = ?", target, models.RoleOwner, "T").
+		Limit(2).Find(&candidates).Error
+	// Never guess a recipient when legacy accounts have overlapping IDs.
+	if err == nil && len(candidates) != 1 {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "recipient not found", Code: codeRecipientNotFound})
 		return u, false
 	}
@@ -115,7 +117,7 @@ func (h *OwnerPortalHandler) findTransferRecipient(w http.ResponseWriter, r *htt
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "could not look up transfer recipient"})
 		return u, false
 	}
-	return u, true
+	return candidates[0], true
 }
 
 // allowRecipientLookup applies the per-owner lookup rate limit.

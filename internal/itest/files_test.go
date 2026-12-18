@@ -44,6 +44,10 @@ func TestClinicLabFiles(t *testing.T) {
 
 	r = call(t, vetA, "GET", base, nil)
 	expect(t, r, http.StatusOK)
+	ownerPath := fmt.Sprintf("/api/owner/pets/%d/procedures/%d/files", petA, lab.ID)
+	expect(t, call(t, owner, "GET", ownerPath, nil), 200)
+	expect(t, upload(t, owner, ownerPath), 404)
+	expect(t, call(t, owner, "DELETE", fmt.Sprintf("%s/%d", ownerPath, f.ID), nil), 404)
 	var list []struct{ FileName string }
 	r.json(t, &list)
 	if len(list) != 1 || list[0].FileName != "ანალიზი.pdf" {

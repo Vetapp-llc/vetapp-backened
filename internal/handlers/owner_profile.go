@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"net/mail"
@@ -48,12 +49,13 @@ type OwnerSummary struct {
 // written to every pets row of the owner and only while the owner has no
 // app account; the rest is the caller's clinic's own.
 type UpdateOwnerRequest struct {
-	Name     *string `json:"name"`
-	Phone    *string `json:"phone"`
-	Email    *string `json:"email"`
-	Address  *string `json:"address"`
-	Discount *int    `json:"discount"`
-	Notes    *string `json:"notes"`
+	AdditionalPhones *[]string `json:"additionalPhones"`
+	Name             *string   `json:"name"`
+	Phone            *string   `json:"phone"`
+	Email            *string   `json:"email"`
+	Address          *string   `json:"address"`
+	Discount         *int      `json:"discount"`
+	Notes            *string   `json:"notes"`
 }
 
 func allDigits(s string) bool {
@@ -146,15 +148,16 @@ func ownerContacts(pets []models.Pet) (name, phone, email string) {
 }
 
 type clinicOwnerProfile struct {
-	Address  string
-	Discount int `gorm:"column:discount_pct"`
-	Notes    string
+	AdditionalPhones []string `gorm:"serializer:json"`
+	Address          string
+	Discount         int `gorm:"column:discount_pct"`
+	Notes            string
 }
 
 func loadClinicOwnerProfile(db *gorm.DB, zip, personalID string) clinicOwnerProfile {
 	var p clinicOwnerProfile
 	if zip != "" {
-		db.Raw(`SELECT address, discount_pct, notes FROM vetapp_private.clinic_owner_profiles
+		db.Raw(`SELECT address, discount_pct, notes, additional_phones FROM vetapp_private.clinic_owner_profiles
 			WHERE zip = ? AND personal_id = ?`, zip, ownerKey(personalID)).Scan(&p)
 	}
 	return p
@@ -179,6 +182,14 @@ func (h *OwnerHandler) ownerCard(r *http.Request, personalID string, pets []mode
 	}
 	zip := middleware.GetClaims(r).Zip
 	p := loadClinicOwnerProfile(h.db, zip, personalID)
+	card.AdditionalPhones = []string{}
+	// The global primary may have changed at another clinic.
+	primary := normalizePhone(phone)
+	for _, n := range p.AdditionalPhones {
+		if n != primary {
+			card.AdditionalPhones = append(card.AdditionalPhones, n)
+		}
+	}
 	card.Address, card.Discount, card.Notes = p.Address, p.Discount, p.Notes
 	if isAdmin(r) || zip != "" {
 		card.Summary = ownerSummary(h.db, personalID, zip, isAdmin(r))
@@ -292,11 +303,11 @@ func (h *OwnerHandler) Update(w http.ResponseWriter, r *http.Request) {
 
 	// Validate the input on its own first; merging with stored values
 	// happens under the locks below.
-	profileChanged := req.Address != nil || req.Discount != nil || req.Notes != nil
+	profileChanged := req.AdditionalPhones != nil || req.Address != nil || req.Discount != nil || req.Notes != nil
 	var reqName, reqPhone, reqEmail, reqAddress, reqNotes string
 	err := func() error {
 		if profileChanged && claims.Zip == "" {
-			return badRequest("address, discount and notes belong to a clinic account")
+			return badRequest("profile fields belong to a clinic account")
 		}
 		if req.Address != nil {
 			reqAddress = strings.TrimSpace(*req.Address)
@@ -342,9 +353,10 @@ func (h *OwnerHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	invalidPhones := errors.New("invalid or duplicate phone numbers")
 	var changed []string
 	err = h.db.Transaction(func(tx *gorm.DB) error {
-		if req.Name != nil || req.Phone != nil || req.Email != nil {
+		if req.Name != nil || req.Phone != nil || req.Email != nil || req.AdditionalPhones != nil {
 			// Same lock as sign-up, on every spelling of the ID, so an
 			// owner cannot register between the account check and the
 			// write. Forms are in a fixed order, so lockers cannot deadlock.
@@ -356,6 +368,25 @@ func (h *OwnerHandler) Update(w http.ResponseWriter, r *http.Request) {
 			var pets []models.Pet
 			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("TRIM(uuid) IN ?", forms).Find(&pets).Error; err != nil {
 				return err
+			}
+			if req.AdditionalPhones != nil && len(*req.AdditionalPhones) > 0 {
+				_, primary, _ := ownerContacts(pets)
+				primary = normalizePhone(primary)
+				if req.Phone != nil {
+					primary = reqPhone
+				}
+				if primary == "" {
+					return invalidPhones
+				}
+				seen := map[string]bool{primary: true}
+				for i, raw := range *req.AdditionalPhones {
+					n := normalizePhone(raw)
+					if n == "" || seen[n] || strings.Trim(raw, " +0123456789()-") != "" {
+						return invalidPhones
+					}
+					seen[n] = true
+					(*req.AdditionalPhones)[i] = n
+				}
 			}
 			// A field counts as changed when any row differs, so saving
 			// the shown value also brings stray rows in line.
@@ -400,19 +431,29 @@ func (h *OwnerHandler) Update(w http.ResponseWriter, r *http.Request) {
 			if req.Notes != nil {
 				p.Notes = reqNotes
 			}
+			if req.AdditionalPhones != nil {
+				p.AdditionalPhones = *req.AdditionalPhones
+			}
+			phones, err := json.Marshal(append([]string{}, p.AdditionalPhones...))
+			if err != nil {
+				return err
+			}
 			if err := tx.Exec(`INSERT INTO vetapp_private.clinic_owner_profiles
-					(zip, personal_id, address, discount_pct, notes, updated_by, updated_at)
-				VALUES (?, ?, ?, ?, ?, ?, now())
+					(zip, personal_id, address, discount_pct, notes, additional_phones, updated_by, updated_at)
+				VALUES (?, ?, ?, ?, ?, ?::jsonb, ?, now())
 				ON CONFLICT (zip, personal_id) DO UPDATE SET address = EXCLUDED.address,
-					discount_pct = EXCLUDED.discount_pct, notes = EXCLUDED.notes,
+					discount_pct = EXCLUDED.discount_pct, notes = EXCLUDED.notes, additional_phones = EXCLUDED.additional_phones,
 					updated_by = EXCLUDED.updated_by, updated_at = now()`,
-				claims.Zip, key, p.Address, p.Discount, p.Notes, claims.UserID).Error; err != nil {
+				claims.Zip, key, p.Address, p.Discount, p.Notes, string(phones), claims.UserID).Error; err != nil {
 				return err
 			}
 		}
 		return nil
 	})
 	switch {
+	case errors.Is(err, invalidPhones):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error(), Code: "invalid_phones"})
+		return
 	case errors.Is(err, errOwnerHasAccount):
 		writeJSON(w, http.StatusConflict, ErrorResponse{
 			Error: "this owner uses the VetApp app; only they can change their name and contacts",

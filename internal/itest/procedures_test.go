@@ -12,7 +12,7 @@ func TestProcedureCreateDerivesFieldsAndStartsUnpaid(t *testing.T) {
 	reset(t)
 	r := call(t, vetA, "POST", "/api/procedures", map[string]interface{}{
 		"uuid": fmt.Sprint(petA), "tp": 1, "date": "2026-09-24", "date2": "2027-09-24",
-		"vac": "კომპლექსური ვაქცინა", "vacn": "Nobivac DHPPi+L", "price": "40",
+		"vac": "კომპლექსური ვაქცინა", "vacn": "Nobivac DHPPi+L", "price": "40", "ser": "A101", "coment": "routine",
 		"phone": "1", "pname": "forged", "owner": "00000000000", "ownern": "forged",
 	})
 	expect(t, r, http.StatusCreated)
@@ -96,7 +96,7 @@ func TestProcedureOnForeignPet(t *testing.T) {
 func TestMicrochipAndSterilisationUpdatePet(t *testing.T) {
 	reset(t)
 	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{
-		"price": "10", "uuid": fmt.Sprint(petA), "tp": 115, "date": "2026-09-20", "chip": "268000000012345",
+		"price": "10", "uuid": fmt.Sprint(petA), "tp": 115, "date": "2026-09-20", "chip": "268000000012345", "vac2": "left shoulder",
 	}), http.StatusCreated)
 	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{
 		"price": "10", "uuid": fmt.Sprint(petA), "tp": 110, "date": "2026-09-21", "vac": "კასტრაცია",
@@ -111,7 +111,7 @@ func TestMicrochipAndSterilisationUpdatePet(t *testing.T) {
 	}
 	var chipProc models.Procedure
 	must(t, db.Where("tp = ?", "115").First(&chipProc).Error)
-	if chipProc.Coment != "268000000012345" {
+	if chipProc.Vac2 != "left shoulder" || chipProc.Coment != "268000000012345" {
 		t.Errorf("chip not kept in coment: %q", chipProc.Coment)
 	}
 }
@@ -188,4 +188,104 @@ func TestProcedureCreateRequiresPrice(t *testing.T) {
 	}
 	// Free on purpose is fine.
 	expect(t, call(t, vetA, "POST", "/api/procedures", map[string]interface{}{"uuid": fmt.Sprint(petA), "tp": 108, "price": "0"}), http.StatusCreated)
+}
+
+func TestPatientTabs(t *testing.T) {
+	reset(t)
+	pet := fmt.Sprint(petA)
+	for _, tp := range []int{1, 2, 22, 222, 116} {
+		insertProc(t, models.Procedure{UUID: pet, SK: clinicA, TP: tp})
+	}
+	for i, p := range []models.Procedure{{UUID: pet, SK: clinicA}, {UUID: pet, SK: clinicB}, {UUID: fmt.Sprint(petB), SK: clinicA}} {
+		p.TP = 116
+		p = insertProc(t, p)
+		must(t, db.Create(&models.ProcedureFile{PetID: p.UUID, ProcedureID: p.ID, FileName: fmt.Sprintf("%d.pdf", i), ObjectKey: fmt.Sprint(i), UploadedBy: vetA}).Error)
+	}
+	r := call(t, vetA, "GET", "/api/pets/"+pet+"/files", nil)
+	expect(t, r, 200)
+	var files struct {
+		Data []struct {
+			FileName    string
+			ProcedureID uint
+		}
+		Total int
+	}
+	r.json(t, &files)
+	if files.Total != 1 || len(files.Data) != 1 || files.Data[0].FileName != "0.pdf" || files.Data[0].ProcedureID == 0 {
+		t.Fatalf("unexpected files %+v", files)
+	}
+	r = call(t, vetA, "GET", "/api/procedures?pet_id="+pet+"&category=lab&pageSize=2", nil)
+	expect(t, r, 200)
+	var labs struct {
+		Total int
+		Data  []models.Procedure
+	}
+	r.json(t, &labs)
+	if labs.Total != 5 || len(labs.Data) != 2 {
+		t.Fatalf("unexpected labs %+v", labs)
+	}
+}
+
+func TestRepeatedImplantCorrection(t *testing.T) {
+	reset(t)
+	add := func(chip, day string) uint {
+		r := call(t, vetA, "POST", "/api/procedures", map[string]any{"tp": 115, "uuid": fmt.Sprint(petA), "chip": chip, "date": day, "price": "15", "vac2": "left shoulder"})
+		expect(t, r, 201)
+		var proc models.Procedure
+		r.json(t, &proc)
+		return proc.ID
+	}
+	latest := add("900000000000002", "2026-05-03")
+	first := add("900000000000001", "2026-04-01")
+	check := func(chip string) {
+		var pet models.Pet
+		must(t, db.First(&pet, petA).Error)
+		if pet.Chip != chip {
+			t.Fatalf("want %s, got %s", chip, pet.Chip)
+		}
+	}
+	check("900000000000002")
+	expect(t, call(t, vetA, "PUT", fmt.Sprintf("/api/procedures/%d", first), map[string]string{"coment": "900000000000003"}), 200)
+	check("900000000000002")
+	expect(t, call(t, vetA, "DELETE", fmt.Sprintf("/api/procedures/%d", latest), nil), 200)
+	check("900000000000003")
+}
+func TestRequiredVaccineFields(t *testing.T) {
+	reset(t)
+	body := map[string]any{"uuid": fmt.Sprint(petA), "tp": 1, "date": "2026-04-04", "date2": "2027-04-04", "vac": "ცოფის საწინააღმდეგო ვაქცინა", "vacn": "Rabisin", "price": "40", "ser": "123", "coment": "routine"}
+	for _, key := range []string{"vac", "vacn", "ser", "date2", "coment"} {
+		old := body[key]
+		delete(body, key)
+		expect(t, call(t, vetA, "POST", "/api/procedures", body), 400)
+		body[key] = old
+	}
+}
+
+func TestJointVisitWindow(t *testing.T) {
+	reset(t)
+	data := map[string]any{"uuid": fmt.Sprint(petA), "tp": 108, "price": "10", "visitStart": "10:30", "visitEnd": "10:20", "jointVet": fmt.Sprint(vetA2)}
+	save := func() resp { return call(t, vetA, "POST", "/api/procedures", data) }
+	expect(t, save(), 400)
+	data["visitEnd"] = "11:40"
+	for _, id := range []uint{vetA, vetB} {
+		data["jointVet"] = fmt.Sprint(id)
+		expect(t, save(), 400)
+	}
+	data["jointVet"] = fmt.Sprint(vetA2)
+	r := save()
+	expect(t, r, 201)
+	var p models.Procedure
+	r.json(t, &p)
+	var got models.Procedure
+	must(t, db.First(&got, p.ID).Error)
+	if got.VisitStart != "10:30" || got.VisitEnd != "11:40" || got.JointVet != fmt.Sprint(vetA2) {
+		t.Fatal("visit details missing")
+	}
+}
+
+func TestRejectMissingDrugAndNonNumericChip(t *testing.T) {
+	reset(t)
+	for _, tp := range []int{11, 12, 115} {
+		expect(t, call(t, vetA, "POST", "/api/procedures", map[string]any{"uuid": fmt.Sprint(petA), "tp": tp, "chip": "12AB", "price": "10"}), 400)
+	}
 }

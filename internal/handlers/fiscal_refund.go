@@ -42,7 +42,7 @@ func (h *PaymentHandler) FiscalRefund(w http.ResponseWriter, r *http.Request) {
 			RefundOwner uint
 			Reservation string
 		}
-		if err := tx.Table(sales).Where("zip=? AND id=? AND state='issued' AND refund_of IS NULL", reg.Zip, req.Sale).Take(&original).Error; err != nil {
+		if err := tx.Table(sales).Where("zip=? AND id=? AND state='issued' AND refund_of IS NULL AND (?='' OR branch='' OR branch=?)", reg.Zip, req.Sale, branchOf(r), branchOf(r)).Take(&original).Error; err != nil {
 			return err
 		}
 		var prior struct {
@@ -119,8 +119,8 @@ func (h *PaymentHandler) FiscalRefund(w http.ResponseWriter, r *http.Request) {
 			return err
 		}
 		return tx.Exec("INSERT INTO "+sales+`
-   (id,zip,pet,cashier_id,request_key,cash,card,discount,procedure_ids,payload,fn,state,refund_of)
-   SELECT ?,zip,pet,?,?,cash,card,discount,procedure_ids,?::jsonb,?,'queued',id FROM `+sales+`
+   (id,zip,pet,cashier_id,request_key,cash,card,discount,procedure_ids,payload,fn,state,refund_of,branch)
+   SELECT ?,zip,pet,?,?,cash,card,discount,procedure_ids,?::jsonb,?,'queued',id,branch FROM `+sales+`
    WHERE zip=? AND id=?`, req.Reservation, claims.UserID, "return-"+req.Reservation, string(payload), reg.Fn, reg.Zip, req.Sale).Error
 	})
 	switch {

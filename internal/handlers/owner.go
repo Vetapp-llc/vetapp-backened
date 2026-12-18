@@ -689,7 +689,7 @@ func buildOwnerProcedureItem(p *models.Procedure, vetNames map[string]string, cl
 	case p.TP == 12: // Dehelminization
 		// PHP form (vet/adddeh.php) puts the dropdown drug choice in
 		// `Deh` and falls back to `Vac` for free-typed custom names.
-		if v := strings.TrimSpace(p.Deh); v != "" {
+		if v := strings.TrimSpace(p.Deh); v != "" && v != otherOption {
 			item.Preparat = cleanText(v)
 		} else {
 			item.Preparat = cleanText(p.Vac)
@@ -1394,7 +1394,12 @@ func (h *OwnerPortalHandler) DeleteProcedure(w http.ResponseWriter, r *http.Requ
 		return
 	}
 
-	if err := h.db.Delete(&proc).Error; err != nil {
+	if err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Delete(&proc).Error; err != nil {
+			return err
+		}
+		return removeProcedureData(tx, proc.ID)
+	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to delete procedure"})
 		return
 	}

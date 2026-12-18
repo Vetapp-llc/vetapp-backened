@@ -108,16 +108,16 @@ func (h *StatsHandler) Clinic(w http.ResponseWriter, r *http.Request) {
 		return h.db.Raw(`SELECT COUNT(DISTINCT uuid)::int FROM pets WHERE vet = ?`, zip).Scan(&totalOwners).Error
 	})
 	g.Go(func() error {
-		return h.db.Raw(`SELECT COUNT(*)::int FROM vaccination WHERE sk = ?`, zip).Scan(&totalRecords).Error
+		return h.db.Raw(`SELECT COUNT(*)::int FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?)`, zip, branchOf(r), branchOf(r)).Scan(&totalRecords).Error
 	})
 	g.Go(func() error {
-		return h.db.Raw(`SELECT TRIM(tp::text) AS type, TRIM(tpname) AS name, COUNT(*)::int AS count FROM vaccination WHERE sk = ? GROUP BY TRIM(tp::text), TRIM(tpname) ORDER BY count DESC LIMIT 10`, zip).Scan(&procs).Error
+		return h.db.Raw(`SELECT TRIM(tp::text) AS type, TRIM(tpname) AS name, COUNT(*)::int AS count FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) GROUP BY TRIM(tp::text), TRIM(tpname) ORDER BY count DESC LIMIT 10`, zip, branchOf(r), branchOf(r)).Scan(&procs).Error
 	})
 	g.Go(func() error {
-		return h.db.Raw(`SELECT TRIM(vac_name) AS name, COUNT(*)::int AS count FROM (SELECT unnest(ARRAY[vac,vac1,vac2,vac3,vac4,vac5,vac6,vac7,vac8,vac9]) AS vac_name FROM vaccination WHERE sk = ?) sub WHERE TRIM(COALESCE(vac_name,'')) != '' GROUP BY TRIM(vac_name) ORDER BY count DESC LIMIT 10`, zip).Scan(&vaccines).Error
+		return h.db.Raw(`SELECT TRIM(vac_name) AS name, COUNT(*)::int AS count FROM (SELECT unnest(ARRAY[vac,vac1,vac2,vac3,vac4,vac5,vac6,vac7,vac8,vac9]) AS vac_name FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?)) sub WHERE TRIM(COALESCE(vac_name,'')) != '' GROUP BY TRIM(vac_name) ORDER BY count DESC LIMIT 10`, zip, branchOf(r), branchOf(r)).Scan(&vaccines).Error
 	})
 	g.Go(func() error {
-		return h.db.Raw(`SELECT LEFT(date, 7) AS month, COUNT(*)::int AS records FROM vaccination WHERE sk = ? AND LENGTH(date) >= 7 GROUP BY LEFT(date, 7) ORDER BY month DESC LIMIT 12`, zip).Scan(&trends).Error
+		return h.db.Raw(`SELECT LEFT(date, 7) AS month, COUNT(*)::int AS records FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND LENGTH(date) >= 7 GROUP BY LEFT(date, 7) ORDER BY month DESC LIMIT 12`, zip, branchOf(r), branchOf(r)).Scan(&trends).Error
 	})
 	// We tolerate partial failures: the dashboard renders gracefully
 	// with zeroes / empty arrays. Errors are noisy in logs already via
@@ -227,8 +227,8 @@ func (h *StatsHandler) DailyClinic(w http.ResponseWriter, r *http.Request) {
 		h.db.Raw(
 			`SELECT tp, TRIM(tpname) AS tp_name, COUNT(*)::int AS count,
 			        COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') AS total
-			 FROM vaccination WHERE sk = ? AND date = ?
-			 GROUP BY tp, TRIM(tpname) ORDER BY count DESC`, zip, date,
+			 FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date = ?
+			 GROUP BY tp, TRIM(tpname) ORDER BY count DESC`, zip, branchOf(r), branchOf(r), date,
 		).Scan(&procs)
 	}()
 
@@ -248,8 +248,8 @@ func (h *StatsHandler) DailyClinic(w http.ResponseWriter, r *http.Request) {
 			`SELECT COALESCE(SUM(CASE WHEN pay = ? AND `+numericSum+` THEN sum::numeric ELSE 0 END)::text, '0') AS card,
 			        COALESCE(SUM(CASE WHEN pay = ? AND `+numericSum+` THEN sum::numeric ELSE 0 END)::text, '0') AS cash,
 			        COALESCE(SUM(CASE WHEN `+numericSum+` THEN sum::numeric ELSE 0 END)::text, '0') AS total
-			 FROM paymethod WHERE zip = ? AND date = ?`,
-			models.PayMethodCard, models.PayMethodCash, zip, date,
+			 FROM paymethod WHERE zip = ? AND (?='' OR vetapp_branch=?) AND date = ?`,
+			models.PayMethodCard, models.PayMethodCash, zip, branchOf(r), branchOf(r), date,
 		).Scan(&payments)
 	}()
 
@@ -273,7 +273,7 @@ func (h *StatsHandler) DailyClinic(w http.ResponseWriter, r *http.Request) {
 	// If paymethod total is empty/0, compute from procedure prices
 	if result.Total == "" || result.Total == "0" {
 		var procTotal string
-		h.db.Raw(`SELECT COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') FROM vaccination WHERE sk = ? AND date = ?`, zip, date).Scan(&procTotal)
+		h.db.Raw(`SELECT COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date = ?`, zip, branchOf(r), branchOf(r), date).Scan(&procTotal)
 		if procTotal != "" {
 			result.Total = procTotal
 		} else {
@@ -338,8 +338,8 @@ func (h *StatsHandler) MonthlyClinic(w http.ResponseWriter, r *http.Request) {
 		h.db.Raw(
 			`SELECT tp, TRIM(tpname) AS tp_name, COUNT(*)::int AS count,
 			        COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') AS total
-			 FROM vaccination WHERE sk = ? AND date BETWEEN ? || '-01' AND ? || '-31'
-			 GROUP BY tp, TRIM(tpname) ORDER BY count DESC`, zip, month, month,
+			 FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? || '-01' AND ? || '-31'
+			 GROUP BY tp, TRIM(tpname) ORDER BY count DESC`, zip, branchOf(r), branchOf(r), month, month,
 		).Scan(&procs)
 	}()
 
@@ -347,8 +347,8 @@ func (h *StatsHandler) MonthlyClinic(w http.ResponseWriter, r *http.Request) {
 		defer wg.Done()
 		h.db.Raw(
 			`SELECT date, COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') AS total, COUNT(*)::int AS count
-			 FROM vaccination WHERE sk = ? AND date BETWEEN ? || '-01' AND ? || '-31'
-			 GROUP BY date ORDER BY date DESC`, zip, month, month,
+			 FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? || '-01' AND ? || '-31'
+			 GROUP BY date ORDER BY date DESC`, zip, branchOf(r), branchOf(r), month, month,
 		).Scan(&daily)
 	}()
 
@@ -363,7 +363,7 @@ func (h *StatsHandler) MonthlyClinic(w http.ResponseWriter, r *http.Request) {
 
 	// Compute total from procedures
 	var totalStr string
-	h.db.Raw(`SELECT COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') FROM vaccination WHERE sk = ? AND date BETWEEN ? || '-01' AND ? || '-31'`, zip, month, month).Scan(&totalStr)
+	h.db.Raw(`SELECT COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? || '-01' AND ? || '-31'`, zip, branchOf(r), branchOf(r), month, month).Scan(&totalStr)
 	if totalStr == "" {
 		totalStr = "0"
 	}
@@ -429,8 +429,8 @@ func (h *StatsHandler) YearlyClinic(w http.ResponseWriter, r *http.Request) {
 		h.db.Raw(
 			`SELECT tp, TRIM(tpname) AS tp_name, COUNT(*)::int AS count,
 			        COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') AS total
-			 FROM vaccination WHERE sk = ? AND date BETWEEN ? || '-01-01' AND ? || '-12-31'
-			 GROUP BY tp, TRIM(tpname) ORDER BY count DESC`, zip, year, year,
+			 FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? || '-01-01' AND ? || '-12-31'
+			 GROUP BY tp, TRIM(tpname) ORDER BY count DESC`, zip, branchOf(r), branchOf(r), year, year,
 		).Scan(&procs)
 	}()
 
@@ -438,8 +438,8 @@ func (h *StatsHandler) YearlyClinic(w http.ResponseWriter, r *http.Request) {
 		defer wg.Done()
 		h.db.Raw(
 			`SELECT LEFT(date, 7) AS month, COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') AS total, COUNT(*)::int AS count
-			 FROM vaccination WHERE sk = ? AND date BETWEEN ? || '-01-01' AND ? || '-12-31'
-			 GROUP BY LEFT(date, 7) ORDER BY month DESC`, zip, year, year,
+			 FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? || '-01-01' AND ? || '-12-31'
+			 GROUP BY LEFT(date, 7) ORDER BY month DESC`, zip, branchOf(r), branchOf(r), year, year,
 		).Scan(&monthly)
 	}()
 
@@ -453,7 +453,7 @@ func (h *StatsHandler) YearlyClinic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var totalStr string
-	h.db.Raw(`SELECT COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') FROM vaccination WHERE sk = ? AND date BETWEEN ? || '-01-01' AND ? || '-12-31'`, zip, year, year).Scan(&totalStr)
+	h.db.Raw(`SELECT COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END)::text, '0') FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? || '-01-01' AND ? || '-12-31'`, zip, branchOf(r), branchOf(r), year, year).Scan(&totalStr)
 	if totalStr == "" {
 		totalStr = "0"
 	}
@@ -628,8 +628,8 @@ func (h *StatsHandler) RangeClinic(w http.ResponseWriter, r *http.Request) {
 	}
 
 	const revenue = `COALESCE(SUM(CASE WHEN price ~ '^[0-9]+(\.[0-9]+){0,1}$' THEN price::numeric END), 0)::text`
-	base := `FROM vaccination WHERE sk = ? AND date BETWEEN ? AND ?`
-	args := []interface{}{zip, from, to}
+	base := `FROM vaccination WHERE sk = ? AND (?='' OR vetapp_branch=?) AND date BETWEEN ? AND ?`
+	args := []interface{}{zip, branchOf(r), branchOf(r), from, to}
 	filtered, fargs := base, args
 	if len(tps) > 0 {
 		filtered = base + ` AND TRIM(tp) IN ?`

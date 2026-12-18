@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"encoding/json"
 	"errors"
+	"gorm.io/gorm/clause"
 	"net/http"
 
 	"vetapp-backend/internal/middleware"
@@ -112,7 +114,7 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "cash_amount and card_amount must both be above 0 and add up to amount"})
 			return
 		}
-		cardPart = &models.Payment{UUID: req.UUID, Date: req.Date, Method: models.PayMethodCard, Amount: req.CardAmount, SK: claims.Zip}
+		cardPart = &models.Payment{Branch: branchOf(r), UUID: req.UUID, Date: req.Date, Method: models.PayMethodCard, Amount: req.CardAmount, SK: claims.Zip}
 	}
 
 	// The API speaks "card"/"cash"; the column stores the Georgian
@@ -120,7 +122,7 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 	// ანგარიშწორება"). Translate on the way in so the clinic's existing
 	// reports — which group by this column — see one consistent set of
 	// values regardless of which frontend recorded the payment.
-	payment := models.Payment{
+	payment := models.Payment{Branch: branchOf(r),
 		UUID:   req.UUID,
 		Date:   req.Date,
 		Method: models.NormalizePayMethod(req.Method),
@@ -154,8 +156,12 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 			replayed = true
 			return tx.First(&payment, prior).Error
 		}
-		q := tx.Model(&models.Procedure{}).
+		var settled []models.Procedure
+		q := tx.Model(&settled).Clauses(clause.Returning{Columns: []clause.Column{{Name: "id"}}}).
 			Where("uuid = ? AND sk = ? AND phone = ?", req.UUID, claims.Zip, "0")
+		if branch := branchOf(r); branch != "" {
+			q = q.Where("(vetapp_branch='' OR vetapp_branch=?)", branch)
+		}
 		if len(req.ProcedureIDs) > 0 {
 			q = q.Where("id IN ?", req.ProcedureIDs)
 		} else {
@@ -179,6 +185,23 @@ func (h *PaymentHandler) Record(w http.ResponseWriter, r *http.Request) {
 			if err := tx.Create(cardPart).Error; err != nil {
 				return err
 			}
+		}
+		// A split payment represents one collection. Keep its total and exact
+		// procedures together, even if another payment is taken that day.
+		ids := make([]uint, len(settled))
+		for i, item := range settled {
+			ids[i] = item.ID
+		}
+		b, err := json.Marshal(ids)
+		if err != nil {
+			return err
+		}
+		var cardID any
+		if cardPart != nil {
+			cardID = cardPart.ID
+		}
+		if err := tx.Exec("INSERT INTO vetapp_private.collections(payment_id,card_payment_id,zip,paid_on,amount,procedure_ids) VALUES(?,?,?,?,?,?::jsonb)", payment.ID, cardID, claims.Zip, req.Date, moneyCents(req.Amount), string(b)).Error; err != nil {
+			return err
 		}
 		return recordIdempotency(tx, r, payment.ID)
 	})
@@ -266,8 +289,8 @@ func (h *PaymentHandler) Daily(w http.ResponseWriter, r *http.Request) {
 		`SELECT COALESCE(SUM(CASE WHEN pay = ? AND `+numericSum+` THEN sum::numeric ELSE 0 END)::text, '0') AS card,
 		        COALESCE(SUM(CASE WHEN pay = ? AND `+numericSum+` THEN sum::numeric ELSE 0 END)::text, '0') AS cash,
 		        COALESCE(SUM(CASE WHEN `+numericSum+` THEN sum::numeric ELSE 0 END)::text, '0') AS total
-		 FROM paymethod WHERE zip = ? AND date = ?`,
-		models.PayMethodCard, models.PayMethodCash, clinic, date,
+		 FROM paymethod WHERE zip = ? AND (?='' OR vetapp_branch=?) AND date = ?`,
+		models.PayMethodCard, models.PayMethodCash, clinic, branchOf(r), branchOf(r), date,
 	).Scan(&summary)
 
 	// Set after the Scan: the aggregate selects no `date` column, so
@@ -299,7 +322,7 @@ func (h *PaymentHandler) History(w http.ResponseWriter, r *http.Request) {
 	}
 	// Raw column name: these Where clauses are SQL strings, so they must
 	// use the real column (`zip`), not the Go field name.
-	query = query.Where("zip = ?", clinic)
+	query = query.Where("zip = ? AND (?='' OR vetapp_branch=?)", clinic, branchOf(r), branchOf(r))
 
 	// NOTE: the documented `vet_id` filter is not supported — paymethod
 	// has no per-staff column (see models.Payment). It is accepted and

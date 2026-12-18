@@ -74,6 +74,9 @@ func TestFiscalCheckout(t *testing.T) {
 	health.SessionState = 2
 	poll(nil)
 	expect(t, pay(vetA2, "one"), 409)
+	must(t, db.Exec(`INSERT INTO vetapp_private.team(zip,vet_id,profile) VALUES(?,?,?::jsonb)`, clinicA, vetA2, `{"shifts":[{"branch":"North"},{"branch":"South"}]}`).Error)
+	must(t, db.Model(&p).Update("vetapp_branch", "South").Error)
+	expect(t, callWithHeaders(t, vetA, "POST", endpoint, body, map[string]string{"X-Vetapp-Branch": "North", "Idempotency-Key": "cross-branch"}), 409)
 	body["procedure_ids"] = []uint{other.ID}
 	expect(t, pay(vetA, "one"), 409)
 	body["procedure_ids"] = []uint{p.ID}

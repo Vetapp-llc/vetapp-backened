@@ -139,3 +139,18 @@ func canAccessPetWithProof(db *gorm.DB, r *http.Request, petID, ownerProof strin
 		id, claims.Zip, strconv.FormatUint(id, 10), claims.Zip).Scan(&ok)
 	return ok
 }
+
+// A verified booking provides temporary access to the patient card and arrival
+// action. It never grants access to the other hospital's records or pet edits.
+func activeBooking(db *gorm.DB, r *http.Request, pet string) bool {
+	c := middleware.GetClaims(r)
+	if c == nil || c.Zip == "" || pet == "" {
+		return false
+	}
+	var found bool
+	err := db.Raw(`SELECT EXISTS(SELECT 1 FROM operationdate a
+ LEFT JOIN vetapp_private.booking_branch b ON b.appointment=a.id AND b.zip=a.sk
+ WHERE a.sk=? AND a.uuid=? AND a.date2>=? AND (?='' OR b.branch IS NULL OR b.branch=?))`,
+		c.Zip, pet, todayGeorgia(), branchOf(r), branchOf(r)).Scan(&found).Error
+	return err == nil && found
+}

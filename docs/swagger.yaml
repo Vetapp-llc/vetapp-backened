@@ -25,6 +25,8 @@ definitions:
     type: object
   internal_handlers.AdminModeStatus:
     properties:
+      branch:
+        type: string
       email:
         type: string
       phone:
@@ -174,6 +176,39 @@ definitions:
     - petId
     - petName
     - type
+    type: object
+  internal_handlers.Catalog:
+    properties:
+      branches:
+        items:
+          type: string
+        type: array
+      category:
+        type: string
+      disabled:
+        type: boolean
+      duration:
+        type: integer
+      expiry:
+        type: string
+      material:
+        type: string
+      product:
+        type: string
+      quantity:
+        type: string
+      serial:
+        type: string
+      species:
+        type: string
+      subtype:
+        type: string
+      unit:
+        type: string
+      vets:
+        items:
+          type: integer
+        type: array
     type: object
   internal_handlers.CertificateOwner:
     properties:
@@ -484,6 +519,8 @@ definitions:
     type: object
   internal_handlers.CreatePriceRequest:
     properties:
+      catalog:
+        $ref: '#/definitions/internal_handlers.Catalog'
       name:
         type: string
       price:
@@ -521,8 +558,19 @@ definitions:
         type: string
       diagn:
         type: string
+      expiry:
+        description: |-
+          Expiry, Quantity and Unit are the drug's expiry date (YYYY-MM-DD)
+          and the amount given ("1", "0.5") in one of the units listed for the
+          type (procedureUnits). Vaccination, dehelminization and
+          ectoparasite prevention only.
+        type: string
       koment:
         type: string
+      lines:
+        items:
+          $ref: '#/definitions/vetapp-backend_internal_models.VisitLine'
+        type: array
       nout:
         type: string
       owner:
@@ -534,6 +582,8 @@ definitions:
       pname:
         type: string
       price:
+        type: string
+      quantity:
         type: string
       sax:
         type: string
@@ -559,6 +609,8 @@ definitions:
         minimum: 1
         type: integer
       tpname:
+        type: string
+      unit:
         type: string
       uuid:
         type: string
@@ -589,6 +641,8 @@ definitions:
           VetName is the member id of the vet who performed the procedure,
           chosen from the clinic's staff (PHP's "ვეტერინარი" dropdown).
           Defaults to the caller. Must be a vet at the caller's clinic.
+        type: string
+      visitKey:
         type: string
     required:
     - tp
@@ -762,8 +816,10 @@ definitions:
         description: panel heading for grouped test results
         type: string
       kind:
-        description: 'Kind: text | textarea | select | result (positive/negative)
-          | date | money'
+        description: |-
+          Kind: text | textarea | select | result (positive/negative) | date
+          | money | quantity (a number plus one of Units, saved as quantity
+          and unit)
         type: string
       label:
         type: string
@@ -780,8 +836,20 @@ definitions:
             type: string
           type: array
         type: object
+      presets:
+        description: |-
+          Presets for a date field: quick picks counted from the procedure
+          date — "21d", "3m", "1y" (days, months, years).
+        items:
+          type: string
+        type: array
       required:
         type: boolean
+      units:
+        description: Units for a quantity field.
+        items:
+          type: string
+        type: array
     required:
     - column
     - kind
@@ -1351,6 +1419,10 @@ definitions:
     type: object
   internal_handlers.OwnerWithPets:
     properties:
+      additionalPhones:
+        items:
+          type: string
+        type: array
       address:
         description: The caller's clinic's own card fields and visit summary.
         type: string
@@ -1557,6 +1629,19 @@ definitions:
     - variety
     - vet
     type: object
+  internal_handlers.PetFileResponse:
+    properties:
+      date:
+        type: string
+      fileName:
+        type: string
+      id:
+        type: integer
+      procedureId:
+        type: integer
+      tpname:
+        type: string
+    type: object
   internal_handlers.PetListItem:
     properties:
       birth:
@@ -1659,6 +1744,8 @@ definitions:
     type: object
   internal_handlers.PriceResponse:
     properties:
+      catalog:
+        $ref: '#/definitions/internal_handlers.Catalog'
       id:
         type: integer
       name:
@@ -1749,10 +1836,14 @@ definitions:
     type: object
   internal_handlers.ProductRequest:
     properties:
+      expiry:
+        type: string
       name:
         type: string
       quantity:
         type: integer
+      serial:
+        type: string
       unitPrice:
         type: string
     required:
@@ -1761,12 +1852,16 @@ definitions:
     type: object
   internal_handlers.ProductResponse:
     properties:
+      expiry:
+        type: string
       id:
         type: integer
       name:
         type: string
       quantity:
         type: integer
+      serial:
+        type: string
       unitPrice:
         type: string
     required:
@@ -2123,14 +2218,30 @@ definitions:
     type: object
   internal_handlers.StaffResponse:
     properties:
+      activeBranch:
+        type: string
+      blockedBranches:
+        items:
+          type: string
+        type: array
+      branches:
+        items:
+          type: string
+        type: array
       email:
         type: string
+      employee:
+        type: boolean
       first_name:
         type: string
       id:
         type: integer
       last_name:
         type: string
+      permissions:
+        additionalProperties:
+          type: boolean
+        type: object
       phone:
         type: string
       role:
@@ -2201,6 +2312,10 @@ definitions:
     type: object
   internal_handlers.UpdateOwnerRequest:
     properties:
+      additionalPhones:
+        items:
+          type: string
+        type: array
       address:
         type: string
       discount:
@@ -2258,10 +2373,14 @@ definitions:
     type: object
   internal_handlers.UpdateProductRequest:
     properties:
+      expiry:
+        type: string
       name:
         type: string
       quantity:
         type: integer
+      serial:
+        type: string
       unitPrice:
         type: string
     type: object
@@ -2384,11 +2503,21 @@ definitions:
       diagn:
         description: Diagnosis
         type: string
+      expiry:
+        description: |-
+          App-only details from vetapp_private.procedure_details (see
+          handlers/procedure_details.go), not columns of `vaccination`: the
+          drug's expiry date and the amount given with its unit.
+        type: string
       id:
         type: integer
       koment:
         description: Vet-internal notes
         type: string
+      lines:
+        items:
+          $ref: '#/definitions/vetapp-backend_internal_models.VisitLine'
+        type: array
       name:
         description: edit-log message column (NOT the pet name — that's PName)
         type: string
@@ -2415,6 +2544,8 @@ definitions:
         type: string
       price:
         description: Price in GEL
+        type: string
+      quantity:
         type: string
       sax:
         description: pet sex denormalized
@@ -2450,6 +2581,8 @@ definitions:
         type: integer
       tpname:
         description: Procedure type display name
+        type: string
+      unit:
         type: string
       uuid:
         description: Pet ID (as string)
@@ -2488,6 +2621,23 @@ definitions:
         type: string
       vetname:
         description: Vet member ID (numeric string) — empty/0 means owner-added
+        type: string
+      visitKey:
+        type: string
+    type: object
+  vetapp-backend_internal_models.VisitLine:
+    properties:
+      excluded:
+        type: boolean
+      id:
+        type: integer
+      name:
+        type: string
+      quantity:
+        type: string
+      unit:
+        type: string
+      unitPrice:
         type: string
     type: object
 host: localhost:8080
@@ -4442,6 +4592,41 @@ paths:
       summary: Border crossing certificate
       tags:
       - pets
+  /pets/{id}/files:
+    get:
+      parameters:
+      - description: Pet ID
+        in: path
+        name: id
+        required: true
+        type: integer
+      - description: Page number
+        in: query
+        name: page
+        type: integer
+      - description: Rows per page
+        in: query
+        name: pageSize
+        type: integer
+      produces:
+      - application/json
+      responses:
+        "200":
+          description: OK
+          schema:
+            allOf:
+            - $ref: '#/definitions/internal_handlers.PaginatedResponse'
+            - properties:
+                data:
+                  items:
+                    $ref: '#/definitions/internal_handlers.PetFileResponse'
+                  type: array
+              type: object
+      security:
+      - BearerAuth: []
+      summary: List patient attachments
+      tags:
+      - procedures
   /pets/{id}/history:
     get:
       parameters:
@@ -4726,6 +4911,12 @@ paths:
         in: query
         name: tp
         type: integer
+      - description: Procedure group
+        enum:
+        - lab
+        in: query
+        name: category
+        type: string
       - description: Page number (default 1)
         in: query
         name: page

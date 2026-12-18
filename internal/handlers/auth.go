@@ -45,7 +45,7 @@ type AuthHandler struct {
 	db           *gorm.DB
 	authService  *services.AuthService
 	smsService   *services.SMSService
-	emailService *services.EmailService
+	emailService EmailSender
 	// publicBaseURL is the absolute URL the email-verification link
 	// points back to (e.g. https://vetapp-backened-production.up.railway.app).
 	// Resolved at construction time from cfg.EmailVerifyBaseURL with
@@ -62,7 +62,7 @@ type AuthHandler struct {
 // `publicBaseURL` is the URL prefix for outgoing verification links.
 // Pass cfg.EmailVerifyBaseURL (or fall back to cfg.BaseURL) — the
 // router does this for us.
-func NewAuthHandler(db *gorm.DB, authService *services.AuthService, smsService *services.SMSService, emailService *services.EmailService, publicBaseURL string) *AuthHandler {
+func NewAuthHandler(db *gorm.DB, authService *services.AuthService, smsService *services.SMSService, emailService EmailSender, publicBaseURL string) *AuthHandler {
 	return &AuthHandler{
 		db:            db,
 		authService:   authService,
@@ -75,6 +75,8 @@ func NewAuthHandler(db *gorm.DB, authService *services.AuthService, smsService *
 // --- Request/Response types ---
 
 type LoginRequest struct {
+	SelectBranch bool `json:"select_branch"`
+	BranchID     uint `json:"branch_id"`
 	// Email is the sign-in identifier: an email address, or — when it has
 	// no "@" — the account's personal ID (memberlogin_members.last_name).
 	Email    string `json:"email" validate:"required"`
@@ -83,8 +85,9 @@ type LoginRequest struct {
 }
 
 type LoginResponse struct {
-	AccessToken  string `json:"access_token" validate:"required"`
-	RefreshToken string `json:"refreshToken" validate:"required"` // camelCase — frontend expects this
+	Branch       *loginBranch `json:"branch,omitempty"`
+	AccessToken  string       `json:"access_token" validate:"required"`
+	RefreshToken string       `json:"refreshToken" validate:"required"` // camelCase — frontend expects this
 }
 
 type RegisterRequest struct {
@@ -237,42 +240,37 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "email is required"})
 		return
 	}
-	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "login-peer", r.RemoteAddr, 180, time.Minute) ||
-		!allowRate(w, r, h.db, h.authService.RateKeySecret(), "login-account", strings.ToLower(identifier), 12, 10*time.Minute) {
+	// Per address: the 5-failure lock below protects one account, this
+	// keeps one machine from trying passwords on (or locking out) many.
+	if !allowRate(w, r, h.db, h.authService.RateKeySecret(), "login-peer", r.RemoteAddr, 180, time.Minute) {
 		return
 	}
-	q := h.db.Where("status = ?", "T")
-	if strings.Contains(identifier, "@") {
-		q = q.Where("LOWER(TRIM(email)) = LOWER(?)", identifier)
-	} else {
-		q = q.Where("TRIM(last_name) = ?", identifier)
-	}
-	var candidates []models.User
-	if err := q.Order("last_login DESC NULLS LAST, id DESC").Limit(5).Find(&candidates).Error; err != nil || len(candidates) == 0 {
-		log.Warn("login_failed", "reason", "user_not_found")
-		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "invalid credentials", Code: codeInvalidCredentials})
-		return
-	}
-
-	// The first candidate whose password matches wins. An email normally
-	// matches one active row; a personal ID can match several (e.g. an
-	// owner account and a clinic account of the same person).
 	var user models.User
-	authed := false
-	for _, c := range candidates {
-		if h.checkPassword(log, &c, req.Password) {
-			user, authed = c, true
-			break
+	var locked bool
+	err := h.db.WithContext(r.Context()).Transaction(func(tx *gorm.DB) error {
+		var e error
+		user, locked, e = h.verifyLogin(tx, log, identifier, req.Password)
+		return e
+	})
+	if err != nil {
+		writeJSON(w, 503, ErrorResponse{Error: "login unavailable"})
+		return
+	}
+	if locked {
+		writeJSON(w, 429, ErrorResponse{Error: "temporarily locked", Code: "account_locked"})
+		return
+	}
+	if user.ID == 0 {
+		writeJSON(w, 401, ErrorResponse{Error: "invalid credentials", Code: codeInvalidCredentials})
+		return
+	}
+	if user.GroupID == models.RoleEmployee {
+		profiles, e := loadTeam(h.db, user.Zip, user.ID)
+		if e != nil || len(profiles) != 1 || !profiles[0].Employee || profiles[0].Inactive || len(profiles[0].Shifts) == 0 {
+			writeJSON(w, 403, ErrorResponse{Error: "access restricted"})
+			return
 		}
 	}
-	if !authed {
-		// Generic 401 — never distinguish "user has corrupt ciphertext"
-		// or "wrong password" so attackers can't enumerate accounts.
-		log.Warn("login_failed", "reason", "invalid_password")
-		writeJSON(w, http.StatusUnauthorized, ErrorResponse{Error: "invalid credentials", Code: codeInvalidCredentials})
-		return
-	}
-
 	mfaVerified := false
 	if user.IsAdmin() && h.authService.AdminMFARequired(user.ID) {
 		step, valid := h.authService.AdminMFAStep(user.ID, req.MFACode, time.Now())
@@ -286,6 +284,18 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		mfaVerified = true
 	}
 
+	if (user.IsVet() || user.GroupID == models.RoleEmployee) && !checkPeer(h.db, user.Zip, user.ID, r.RemoteAddr) {
+		writeJSON(w, 403, ErrorResponse{Error: "access restricted"})
+		return
+	}
+	var selected *loginBranch
+	if req.SelectBranch && (user.IsVet() || user.GroupID == models.RoleEmployee) {
+		var ok bool
+		selected, ok = chooseLoginBranch(w, r, h.db, user, req.BranchID)
+		if !ok {
+			return
+		}
+	}
 	tokens, err := h.authService.StartSession(h.db.WithContext(r.Context()), &user, mfaVerified)
 	if err != nil {
 		log.Error("login_failed", "reason", "token_generation", "error", err)
@@ -293,6 +303,10 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if (user.IsVet() || user.GroupID == models.RoleEmployee) && recordLogin(h.db, h.authService, tokens, r.RemoteAddr, selected) != nil {
+		writeJSON(w, 403, ErrorResponse{Error: "access restricted"})
+		return
+	}
 	// Update last login
 	now := time.Now()
 	h.db.Model(&user).Update("last_login", now)
@@ -302,6 +316,7 @@ func (h *AuthHandler) Login(w http.ResponseWriter, r *http.Request) {
 	log.Info("login_success", "user_id", user.ID, "clinic", user.Zip)
 
 	writeJSON(w, http.StatusOK, LoginResponse{
+		Branch:       selected,
 		AccessToken:  tokens.AccessToken,
 		RefreshToken: tokens.RefreshToken,
 	})
@@ -414,7 +429,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	// simultaneous sign-ups with one ID cannot both pass.
 	tx := h.db.Begin()
 	defer tx.Rollback()
-	tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('register|' || ?))`, personalID)
+	tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('register|' || LOWER(?)))`, personalID)
 	// And on the email, so two sign-ups with one address (different IDs)
 	// cannot both pass the check above.
 	tx.Exec(`SELECT pg_advisory_xact_lock(hashtext('register-email|' || LOWER(TRIM(?))))`, email)
@@ -426,7 +441,7 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	}
 	var taken int64
 	tx.Model(&models.User{}).
-		Where("TRIM(last_name) = ? AND group_id = ?", personalID, models.RoleOwner).
+		Where("LOWER(TRIM(last_name)) = LOWER(?) AND group_id = ?", personalID, models.RoleOwner).
 		Count(&taken)
 	if taken > 0 {
 		log.Warn("register_failed", "reason", "personal_id_in_use")
@@ -438,6 +453,17 @@ func (h *AuthHandler) Register(w http.ResponseWriter, r *http.Request) {
 	// verified phone the clinic has on record for it; otherwise anyone
 	// could type someone else's ID and see their pets. (IDs whose pets
 	// carry no usable phone can't be checked and are let through.)
+	// Keep the clinic's original identifier for ownership and phone verification.
+	if strings.ToLower(personalID) != strings.ToUpper(personalID) {
+		var matches []string
+		if err := tx.Raw("SELECT DISTINCT TRIM(uuid) FROM pets WHERE LOWER(TRIM(uuid))=LOWER(?) LIMIT 2", personalID).Scan(&matches).Error; err != nil || len(matches) > 1 {
+			writeJSON(w, http.StatusConflict, ErrorResponse{Error: "could not verify personal ID", Code: codeIdentityUnverified})
+			return
+		}
+		if len(matches) == 1 {
+			personalID = matches[0]
+		}
+	}
 	if !phoneOnRecordFor(tx, personalID, phone) {
 		log.Warn("register_failed", "reason", "identity_unverified")
 		writeJSON(w, http.StatusConflict, ErrorResponse{
@@ -635,6 +661,19 @@ func (h *AuthHandler) UpdateMe(w http.ResponseWriter, r *http.Request) {
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "try again later"})
 				return
+			}
+			if role == "" {
+				// An admin of any one branch unlocks admin mode with this
+				// phone too — whichever branch the session is on now.
+				var branchAdmin bool
+				if err := h.db.WithContext(r.Context()).Raw(`SELECT EXISTS (SELECT 1 FROM vetapp_private.branch_grants
+					WHERE user_id = ? AND zip = ? AND permissions->>'role' = 'admin')`, user.ID, claims.Zip).Scan(&branchAdmin).Error; err != nil {
+					writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "try again later"})
+					return
+				}
+				if branchAdmin {
+					role = "admin"
+				}
 			}
 			if role != "" {
 				until, err := unlockedUntil(h.db.WithContext(r.Context()), claims.SessionID, claims.UserID)
@@ -1196,7 +1235,7 @@ func (h *AuthHandler) OTPSend(w http.ResponseWriter, r *http.Request) {
 	}
 	if req.Type == "recovery" {
 		var n int64
-		h.db.Model(&models.User{}).Where(phoneMatchSQL+" AND status = ?", phone, phone, "T").Count(&n)
+		h.db.Model(&models.User{}).Where(phoneMatchSQL+" AND status = ? AND group_id = ?", phone, phone, "T", models.RoleOwner).Count(&n)
 		if n == 0 {
 			writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "no account with this phone number", Code: codeUserNotFound})
 			return
@@ -1319,7 +1358,7 @@ func (h *AuthHandler) PasswordReset(w http.ResponseWriter, r *http.Request) {
 	// legacy accounts can share a number — reset the one used last.
 	phone := normalizePhone(otp.Phone)
 	var user models.User
-	if err := h.db.Where(phoneMatchSQL+" AND status = ?", phone, phone, "T").
+	if err := h.db.Where(phoneMatchSQL+" AND status = ? AND group_id = ?", phone, phone, "T", models.RoleOwner).
 		Order("last_login DESC NULLS LAST, id DESC").First(&user).Error; err != nil {
 		log.Warn("password_reset_failed", "reason", "user_not_found")
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "user not found", Code: codeUserNotFound})
@@ -1413,7 +1452,9 @@ func consumeOTP(tx *gorm.DB, id uint) bool {
 // no pet under the ID has a usable phone, or one of them is this phone.
 func phoneOnRecordFor(db *gorm.DB, personalID, phone string) bool {
 	var phones []string
-	db.Raw(`SELECT DISTINCT phone FROM pets WHERE TRIM(uuid) = ? AND TRIM(COALESCE(phone, '')) <> ''`, personalID).Scan(&phones)
+	if err := db.Raw(`SELECT DISTINCT phone FROM pets WHERE TRIM(uuid) IN ? AND TRIM(COALESCE(phone, '')) <> ''`, personalIDForms(personalID)).Scan(&phones).Error; err != nil {
+		return false
+	}
 	usable := false
 	for _, p := range phones {
 		n := normalizePhone(p)
@@ -1452,4 +1493,31 @@ func updatePasswordAndRevoke(tx *gorm.DB, userID uint, encrypted []byte, hash st
 		return err
 	}
 	return services.RevokeUserSessions(tx, userID)
+}
+
+func chooseLoginBranch(w http.ResponseWriter, r *http.Request, db *gorm.DB, user models.User, branchID uint) (*loginBranch, bool) {
+	var selected *loginBranch
+	choices, e := loginBranches(db, user, r.RemoteAddr)
+	if e != nil {
+		writeJSON(w, 503, ErrorResponse{Error: "branch lookup unavailable"})
+		return nil, false
+	}
+	if branchID != 0 {
+		for _, b := range choices {
+			if b.ID == branchID {
+				selected = &b
+				break
+			}
+		}
+		if selected == nil {
+			writeJSON(w, 403, ErrorResponse{Error: "branch unavailable"})
+			return nil, false
+		}
+	} else if len(choices) > 1 {
+		writeJSON(w, 409, map[string]any{"code": "select_branch", "branches": choices})
+		return nil, false
+	} else if len(choices) == 1 {
+		selected = &choices[0]
+	}
+	return selected, true
 }
