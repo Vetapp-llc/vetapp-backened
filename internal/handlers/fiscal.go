@@ -109,6 +109,9 @@ func (h *PaymentHandler) FiscalStatus(w http.ResponseWriter, r *http.Request) {
 				Joins("LEFT JOIN "+sales+" AS r ON r.refund_of=s.id AND r.zip=s.zip").
 				Joins("LEFT JOIN "+sales+" AS original ON original.id=s.refund_of AND original.zip=s.zip").
 				Where("s.zip=?", reg.Zip)
+			if branch := branchOf(r); branch != "" {
+				scope = scope.Where("(s.branch='' OR s.branch=?)", branch)
+			}
 			if pet != "" {
 				scope = scope.Where("s.pet=?", pet)
 			}
@@ -184,7 +187,7 @@ func (h *PaymentHandler) FiscalSale(w http.ResponseWriter, r *http.Request) {
 			Discount   int
 			IDsMatch   bool `gorm:"column:ids_match"`
 		}
-		if err := tx.Table(sales).Select("id,pet,cashier_id,cash,card,discount,(refund_of IS NULL AND procedure_ids = ?::jsonb) AS ids_match", string(ids)).Where("zip=? AND request_key=?", reg.Zip, key).Scan(&prior).Error; err != nil {
+		if err := tx.Table(sales).Select("id,pet,cashier_id,cash,card,discount,(refund_of IS NULL AND procedure_ids = ?::jsonb) AS ids_match", string(ids)).Where("zip=? AND request_key=? AND (?='' OR branch=?)", reg.Zip, key, branchOf(r), branchOf(r)).Scan(&prior).Error; err != nil {
 			return err
 		}
 		if prior.ID != "" {
@@ -216,7 +219,7 @@ func (h *PaymentHandler) FiscalSale(w http.ResponseWriter, r *http.Request) {
 			return errRegister
 		}
 		var rows []models.Procedure
-		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("sk=? AND uuid=? AND phone='0' AND id IN ?", reg.Zip, req.Pet, req.IDs).Order("id").Find(&rows).Error; err != nil {
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).Where("sk=? AND uuid=? AND phone='0' AND id IN ? AND (?='' OR vetapp_branch='' OR vetapp_branch=?)", reg.Zip, req.Pet, req.IDs, branchOf(r), branchOf(r)).Order("id").Find(&rows).Error; err != nil {
 			return err
 		}
 		if len(rows) != len(req.IDs) {
@@ -244,7 +247,7 @@ func (h *PaymentHandler) FiscalSale(w http.ResponseWriter, r *http.Request) {
 		if err != nil {
 			return err
 		}
-		if err := tx.Exec("INSERT INTO "+sales+" (id,zip,pet,cashier_id,request_key,cash,card,discount,procedure_ids,payload,fn,state) VALUES (?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,'queued')", id, reg.Zip, req.Pet, claims.UserID, key, req.Cash, req.Card, req.Discount, string(ids), string(payload), reg.Fn).Error; err != nil {
+		if err := tx.Exec("INSERT INTO "+sales+" (id,zip,pet,cashier_id,request_key,cash,card,discount,procedure_ids,payload,fn,state,branch) VALUES (?,?,?,?,?,?,?,?,?::jsonb,?::jsonb,?,'queued',?)", id, reg.Zip, req.Pet, claims.UserID, key, req.Cash, req.Card, req.Discount, string(ids), string(payload), reg.Fn, branchOf(r)).Error; err != nil {
 			return err
 		}
 		changed := tx.Model(&models.Procedure{}).Where("id IN ? AND sk=? AND phone='0'", req.IDs, reg.Zip).Updates(map[string]any{"phone": "1", "company": "RUB"})

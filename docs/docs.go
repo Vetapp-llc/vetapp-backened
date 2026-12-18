@@ -5279,6 +5279,9 @@ const docTemplate = `{
         "internal_handlers.AdminModeStatus": {
             "type": "object",
             "properties": {
+                "branch": {
+                    "type": "string"
+                },
                 "email": {
                     "type": "string"
                 },
@@ -5489,6 +5492,56 @@ const docTemplate = `{
                 },
                 "type": {
                     "type": "string"
+                }
+            }
+        },
+        "internal_handlers.Catalog": {
+            "type": "object",
+            "properties": {
+                "branches": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "category": {
+                    "type": "string"
+                },
+                "disabled": {
+                    "type": "boolean"
+                },
+                "duration": {
+                    "type": "integer"
+                },
+                "expiry": {
+                    "type": "string"
+                },
+                "material": {
+                    "type": "string"
+                },
+                "product": {
+                    "type": "string"
+                },
+                "quantity": {
+                    "type": "string"
+                },
+                "serial": {
+                    "type": "string"
+                },
+                "species": {
+                    "type": "string"
+                },
+                "subtype": {
+                    "type": "string"
+                },
+                "unit": {
+                    "type": "string"
+                },
+                "vets": {
+                    "type": "array",
+                    "items": {
+                        "type": "integer"
+                    }
                 }
             }
         },
@@ -5921,6 +5974,9 @@ const docTemplate = `{
                 "price"
             ],
             "properties": {
+                "catalog": {
+                    "$ref": "#/definitions/internal_handlers.Catalog"
+                },
                 "name": {
                     "type": "string"
                 },
@@ -5968,8 +6024,18 @@ const docTemplate = `{
                 "diagn": {
                     "type": "string"
                 },
+                "expiry": {
+                    "description": "Expiry, Quantity and Unit are the drug's expiry date (YYYY-MM-DD)\nand the amount given (\"1\", \"0.5\") in one of the units listed for the\ntype (procedureUnits). Vaccination, dehelminization and\nectoparasite prevention only.",
+                    "type": "string"
+                },
                 "koment": {
                     "type": "string"
+                },
+                "lines": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/vetapp-backend_internal_models.VisitLine"
+                    }
                 },
                 "nout": {
                     "type": "string"
@@ -5987,6 +6053,9 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "price": {
+                    "type": "string"
+                },
+                "quantity": {
                     "type": "string"
                 },
                 "sax": {
@@ -6024,6 +6093,9 @@ const docTemplate = `{
                     "minimum": 1
                 },
                 "tpname": {
+                    "type": "string"
+                },
+                "unit": {
                     "type": "string"
                 },
                 "uuid": {
@@ -6064,6 +6136,9 @@ const docTemplate = `{
                 },
                 "vetname": {
                     "description": "VetName is the member id of the vet who performed the procedure,\nchosen from the clinic's staff (PHP's \"ვეტერინარი\" dropdown).\nDefaults to the caller. Must be a vet at the caller's clinic.",
+                    "type": "string"
+                },
+                "visitKey": {
                     "type": "string"
                 }
             }
@@ -6321,7 +6396,7 @@ const docTemplate = `{
                     "type": "string"
                 },
                 "kind": {
-                    "description": "Kind: text | textarea | select | result (positive/negative) | date | money",
+                    "description": "Kind: text | textarea | select | result (positive/negative) | date\n| money | quantity (a number plus one of Units, saved as quantity\nand unit)",
                     "type": "string"
                 },
                 "label": {
@@ -6343,8 +6418,22 @@ const docTemplate = `{
                         }
                     }
                 },
+                "presets": {
+                    "description": "Presets for a date field: quick picks counted from the procedure\ndate — \"21d\", \"3m\", \"1y\" (days, months, years).",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "required": {
                     "type": "boolean"
+                },
+                "units": {
+                    "description": "Units for a quantity field.",
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
                 }
             }
         },
@@ -7591,6 +7680,9 @@ const docTemplate = `{
                 "price"
             ],
             "properties": {
+                "catalog": {
+                    "$ref": "#/definitions/internal_handlers.Catalog"
+                },
                 "id": {
                     "type": "integer"
                 },
@@ -7724,11 +7816,17 @@ const docTemplate = `{
                 "unitPrice"
             ],
             "properties": {
+                "expiry": {
+                    "type": "string"
+                },
                 "name": {
                     "type": "string"
                 },
                 "quantity": {
                     "type": "integer"
+                },
+                "serial": {
+                    "type": "string"
                 },
                 "unitPrice": {
                     "type": "string"
@@ -7744,6 +7842,9 @@ const docTemplate = `{
                 "unitPrice"
             ],
             "properties": {
+                "expiry": {
+                    "type": "string"
+                },
                 "id": {
                     "type": "integer"
                 },
@@ -7752,6 +7853,9 @@ const docTemplate = `{
                 },
                 "quantity": {
                     "type": "integer"
+                },
+                "serial": {
+                    "type": "string"
                 },
                 "unitPrice": {
                     "type": "string"
@@ -8253,8 +8357,26 @@ const docTemplate = `{
                 "status"
             ],
             "properties": {
+                "activeBranch": {
+                    "type": "string"
+                },
+                "blockedBranches": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
+                "branches": {
+                    "type": "array",
+                    "items": {
+                        "type": "string"
+                    }
+                },
                 "email": {
                     "type": "string"
+                },
+                "employee": {
+                    "type": "boolean"
                 },
                 "first_name": {
                     "type": "string"
@@ -8264,6 +8386,12 @@ const docTemplate = `{
                 },
                 "last_name": {
                     "type": "string"
+                },
+                "permissions": {
+                    "type": "object",
+                    "additionalProperties": {
+                        "type": "boolean"
+                    }
                 },
                 "phone": {
                     "type": "string"
@@ -8449,11 +8577,17 @@ const docTemplate = `{
         "internal_handlers.UpdateProductRequest": {
             "type": "object",
             "properties": {
+                "expiry": {
+                    "type": "string"
+                },
                 "name": {
                     "type": "string"
                 },
                 "quantity": {
                     "type": "integer"
+                },
+                "serial": {
+                    "type": "string"
                 },
                 "unitPrice": {
                     "type": "string"
@@ -8626,12 +8760,22 @@ const docTemplate = `{
                     "description": "Diagnosis",
                     "type": "string"
                 },
+                "expiry": {
+                    "description": "App-only details from vetapp_private.procedure_details (see\nhandlers/procedure_details.go), not columns of ` + "`" + `vaccination` + "`" + `: the\ndrug's expiry date and the amount given with its unit.",
+                    "type": "string"
+                },
                 "id": {
                     "type": "integer"
                 },
                 "koment": {
                     "description": "Vet-internal notes",
                     "type": "string"
+                },
+                "lines": {
+                    "type": "array",
+                    "items": {
+                        "$ref": "#/definitions/vetapp-backend_internal_models.VisitLine"
+                    }
                 },
                 "name": {
                     "description": "edit-log message column (NOT the pet name — that's PName)",
@@ -8667,6 +8811,9 @@ const docTemplate = `{
                 },
                 "price": {
                     "description": "Price in GEL",
+                    "type": "string"
+                },
+                "quantity": {
                     "type": "string"
                 },
                 "sax": {
@@ -8714,6 +8861,9 @@ const docTemplate = `{
                     "description": "Procedure type display name",
                     "type": "string"
                 },
+                "unit": {
+                    "type": "string"
+                },
                 "uuid": {
                     "description": "Pet ID (as string)",
                     "type": "string"
@@ -8756,6 +8906,32 @@ const docTemplate = `{
                 },
                 "vetname": {
                     "description": "Vet member ID (numeric string) — empty/0 means owner-added",
+                    "type": "string"
+                },
+                "visitKey": {
+                    "type": "string"
+                }
+            }
+        },
+        "vetapp-backend_internal_models.VisitLine": {
+            "type": "object",
+            "properties": {
+                "excluded": {
+                    "type": "boolean"
+                },
+                "id": {
+                    "type": "integer"
+                },
+                "name": {
+                    "type": "string"
+                },
+                "quantity": {
+                    "type": "string"
+                },
+                "unit": {
+                    "type": "string"
+                },
+                "unitPrice": {
                     "type": "string"
                 }
             }

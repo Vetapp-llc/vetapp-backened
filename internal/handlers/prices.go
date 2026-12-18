@@ -1,7 +1,9 @@
 package handlers
 
 import (
+	"errors"
 	"net/http"
+	"slices"
 	"strings"
 
 	"vetapp-backend/internal/middleware"
@@ -25,15 +27,17 @@ func NewPriceHandler(db *gorm.DB) *PriceHandler {
 
 // CreatePriceRequest is the request body for adding a price.
 type CreatePriceRequest struct {
-	Name  string `json:"name" validate:"required"`
-	Price string `json:"price" validate:"required"`
+	Catalog *Catalog `json:"catalog,omitempty"`
+	Name    string   `json:"name" validate:"required"`
+	Price   string   `json:"price" validate:"required"`
 }
 
 // PriceResponse is the API response for a price entry.
 type PriceResponse struct {
-	ID    uint   `json:"id" validate:"required"`
-	Name  string `json:"name" validate:"required"`
-	Price string `json:"price" validate:"required"`
+	Catalog *Catalog `json:"catalog,omitempty"`
+	ID      uint     `json:"id" validate:"required"`
+	Name    string   `json:"name" validate:"required"`
+	Price   string   `json:"price" validate:"required"`
 }
 
 func priceToResponse(p models.Price) PriceResponse {
@@ -68,6 +72,18 @@ func (h *PriceHandler) List(w http.ResponseWriter, r *http.Request) {
 		items[i] = priceToResponse(p)
 	}
 
+	if err := loadCatalog(h.db, clinic, items); err != nil {
+		writeJSON(w, 500, ErrorResponse{Error: "failed to load catalog"})
+		return
+	}
+	if branch := branchOf(r); branch != "" && !isAdmin(r) {
+		scope, _ := r.Context().Value(branchKey{}).(branchScope)
+		if scope.Grant.Role != "owner" && !(scope.GlobalAdmin && scope.Grant.Role == "admin") {
+			items = slices.DeleteFunc(items, func(p PriceResponse) bool {
+				return p.Catalog != nil && len(p.Catalog.Branches) > 0 && !slices.Contains(p.Catalog.Branches, branch)
+			})
+		}
+	}
 	writeJSON(w, http.StatusOK, items)
 }
 
@@ -106,12 +122,27 @@ func (h *PriceHandler) Create(w http.ResponseWriter, r *http.Request) {
 		SK:    claims.Zip,
 	}
 
-	if err := h.db.Create(&price).Error; err != nil {
+	if !setLocalPrice(r, &req.Catalog) {
+		writeJSON(w, 403, ErrorResponse{Error: "price outside branch"})
+		return
+	}
+	if msg := req.Catalog.validate(h.db, price.SK, price.Name); msg != "" {
+		writeJSON(w, 400, ErrorResponse{Error: msg})
+		return
+	}
+	if err := h.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Create(&price).Error; err != nil {
+			return err
+		}
+		return saveCatalog(tx, price, req.Catalog)
+	}); err != nil {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to create price"})
 		return
 	}
 
-	writeJSON(w, http.StatusCreated, priceToResponse(price))
+	response := priceToResponse(price)
+	response.Catalog = req.Catalog
+	writeJSON(w, http.StatusCreated, response)
 }
 
 // Update edits an existing price.
@@ -150,17 +181,40 @@ func (h *PriceHandler) Update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.db.Model(&price).Select("name", "price").Updates(&price).Error; err != nil {
+	if req.Catalog != nil && !setLocalPrice(r, &req.Catalog) {
+		writeJSON(w, 403, ErrorResponse{Error: "price outside branch"})
+		return
+	}
+	if msg := req.Catalog.validate(h.db, price.SK, price.Name); msg != "" {
+		writeJSON(w, 400, ErrorResponse{Error: msg})
+		return
+	}
+	if err := h.db.Transaction(func(tx *gorm.DB) error {
+		if !localPrice(tx, r, price.ID) {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Model(&price).Select("name", "price").Updates(&price).Error; err != nil {
+			return err
+		}
+		return saveCatalog(tx, price, req.Catalog)
+	}); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeJSON(w, 403, ErrorResponse{Error: "shared or other branch price"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update price"})
 		return
 	}
-	writeJSON(w, http.StatusOK, priceToResponse(price))
+	response := priceToResponse(price)
+	response.Catalog = req.Catalog
+	writeJSON(w, http.StatusOK, response)
 }
 
 // UpdatePriceRequest is a partial update; omitted fields keep their value.
 type UpdatePriceRequest struct {
-	Name  *string `json:"name"`
-	Price *string `json:"price"`
+	Catalog *Catalog `json:"catalog,omitempty"`
+	Name    *string  `json:"name"`
+	Price   *string  `json:"price"`
 }
 
 // validatePrice checks a price-list entry. The price is free text on
@@ -196,7 +250,19 @@ func (h *PriceHandler) Delete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.db.Delete(&price).Error; err != nil {
+	if err := h.db.Transaction(func(tx *gorm.DB) error {
+		if !localPrice(tx, r, price.ID) {
+			return gorm.ErrRecordNotFound
+		}
+		if err := tx.Delete(&price).Error; err != nil {
+			return err
+		}
+		return tx.Exec("DELETE FROM vetapp_private.catalog WHERE price_id = ? AND zip = ?", price.ID, price.SK).Error
+	}); err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			writeJSON(w, 403, ErrorResponse{Error: "shared or other branch price"})
+			return
+		}
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to delete price"})
 		return
 	}

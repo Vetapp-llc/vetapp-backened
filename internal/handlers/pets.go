@@ -4,6 +4,7 @@ import (
 	"errors"
 	"math"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -227,7 +228,7 @@ func (h *PetHandler) List(w http.ResponseWriter, r *http.Request) {
 // @Router /pets/{id} [get]
 func (h *PetHandler) Get(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
-	if !canAccessPet(h.db, r, id) {
+	if !canAccessPet(h.db, r, id) && !activeBooking(h.db, r, id) {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "pet not found"})
 		return
 	}
@@ -318,6 +319,10 @@ func (h *PetHandler) Create(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "this account has no clinic"})
 		return
 	}
+	if chip := strings.TrimSpace(req.Chip); chip != "" && !onlyDigits(chip) {
+		writeJSON(w, 400, ErrorResponse{Error: "chip must be digits"})
+		return
+	}
 	if req.Date != "" && !isISODate(req.Date) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "date must be YYYY-MM-DD"})
 		return
@@ -357,15 +362,31 @@ func (h *PetHandler) Create(w http.ResponseWriter, r *http.Request) {
 				return err
 			}
 		}
-		var phones []string
-		if err := tx.Model(&models.Pet{}).Where("TRIM(uuid) IN ?", forms).Distinct().Pluck("phone", &phones).Error; err != nil {
+		// The owner's numbers so far: the app account's first, then the
+		// pets', newest first. Old owners often have several (family
+		// members, clinics typing different ones) — any of them is fine;
+		// only a brand-new number is refused.
+		var known []string
+		var account []string
+		if err := tx.Model(&models.User{}).Where("TRIM(last_name) IN ? AND group_id = ?", forms, models.RoleOwner).
+			Pluck("phone", &account).Error; err != nil {
 			return err
 		}
-		for _, existing := range phones {
-			if n := normalizePhone(existing); n != "" {
-				if strings.TrimSpace(pet.Phone) != "" && normalizePhone(pet.Phone) != n {
-					return phoneMismatch
-				}
+		var phones []string
+		if err := tx.Model(&models.Pet{}).Where("TRIM(uuid) IN ?", forms).Order("id DESC").Pluck("phone", &phones).Error; err != nil {
+			return err
+		}
+		for _, p := range append(account, phones...) {
+			if n := normalizePhone(p); n != "" && !slices.Contains(known, n) {
+				known = append(known, n)
+			}
+		}
+		if len(known) > 0 {
+			if strings.TrimSpace(pet.Phone) == "" {
+				pet.Phone = known[0]
+			} else if n := normalizePhone(pet.Phone); !slices.Contains(known, n) {
+				return phoneMismatch
+			} else {
 				pet.Phone = n
 			}
 		}
@@ -483,7 +504,11 @@ func (h *PetHandler) Update(w http.ResponseWriter, r *http.Request) {
 		set(&pet.Variety, req.Variety)
 		set(&pet.Color, req.Color)
 		set(&pet.Date, req.Date)
+		beforeChip := pet.Chip
 		set(&pet.Chip, req.Chip)
+		if pet.Chip != "" && pet.Chip != beforeChip && !onlyDigits(pet.Chip) {
+			return badRequest("chip must be digits")
+		}
 		set(&pet.ChipDate, req.ChipDate)
 		set(&pet.Cast, req.Cast)
 		set(&pet.CastDate, req.CastDate)
@@ -652,8 +677,7 @@ func (h *PetHandler) History(w http.ResponseWriter, r *http.Request) {
 
 // CertificateResponse is everything vet/cross.php prints on the
 // trilingual border-crossing certificate. Each record is the pet's most
-// recent of its kind at any clinic (the certificate travels with the
-// pet); a missing one is null.
+// recent of its kind in this hospital. Missing treatments are null.
 type CertificateResponse struct {
 	Pet             CertificatePet        `json:"pet" validate:"required"`
 	Owner           CertificateOwner      `json:"owner" validate:"required"`
@@ -679,8 +703,7 @@ type CertificatePet struct {
 }
 
 // CertificateTreatment is one treatment line: only what cross.php prints.
-// The records may come from other clinics, so nothing else — notes,
-// prices, payment state — leaves the server.
+// Notes, prices and payment state are omitted.
 type CertificateTreatment struct {
 	Date  string `json:"date" validate:"required"`
 	Date2 string `json:"date2" validate:"required"`
@@ -758,10 +781,10 @@ func (h *PetHandler) Certificate(w http.ResponseWriter, r *http.Request) {
 				WHEN tp = '11' OR tpname = 'ექტოპარაზიტების პრევენცია' THEN 'ecto'
 			END AS kind, *
 			FROM vaccination
-			WHERE uuid = ?
+			WHERE uuid = ? AND (? OR sk = ?)
 		) v
 		WHERE kind IS NOT NULL
-		ORDER BY kind, id DESC`, vacRabies, vacComplex, petIDStr).Scan(&rows)
+		ORDER BY kind, id DESC`, vacRabies, vacComplex, petIDStr, isAdmin(r), middleware.GetClaims(r).Zip).Scan(&rows)
 
 	resp := CertificateResponse{Pet: CertificatePet{
 		ID: pet.ID, Name: pet.Name, Pet: pet.Pet, Sex: pet.Sex, Variety: pet.Variety, Color: pet.Color,

@@ -199,6 +199,7 @@ func (h *AuthHandler) DeviceStaff(w http.ResponseWriter, r *http.Request) {
 // --- PIN sign-in ---
 
 type PinLoginRequest struct {
+	BranchID    uint   `json:"branch_id"`
 	DeviceToken string `json:"device_token" validate:"required"`
 	UserID      uint   `json:"user_id" validate:"required"`
 	Pin         string `json:"pin" validate:"required"`
@@ -248,6 +249,23 @@ func (h *AuthHandler) PinLogin(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// A temporary password lock also applies on a previously trusted device.
+	// Same key the password login counts failures under: the email, or
+	// for a legacy account without one, the personal ID it signs in with.
+	lockKey := h.loginKey(user.Email)
+	if strings.TrimSpace(user.Email) == "" {
+		lockKey = h.loginKey(strings.TrimSpace(user.LastName))
+	}
+	var locked bool
+	if err := db.Raw("SELECT EXISTS (SELECT 1 FROM vetapp_private.login_failures WHERE identity=? AND failures>=5 AND until_at>now())", lockKey).Scan(&locked).Error; err != nil {
+		writeJSON(w, 503, ErrorResponse{Error: "login unavailable"})
+		return
+	}
+	if locked {
+		writeJSON(w, 429, ErrorResponse{Error: "temporarily locked", Code: "account_locked"})
+		return
+	}
+
 	// Spend an attempt before checking, so parallel guesses cannot get
 	// past the limit; a correct PIN gives it back below.
 	var pin struct {
@@ -283,16 +301,28 @@ func (h *AuthHandler) PinLogin(w http.ResponseWriter, r *http.Request) {
 	}
 
 	db.Exec("UPDATE "+staffPinTable+" SET failed_attempts = 0 WHERE user_id = ?", user.ID)
+	if user.IsVet() && !checkPeer(h.db, user.Zip, user.ID, r.RemoteAddr) {
+		writeJSON(w, 403, ErrorResponse{Error: "access restricted"})
+		return
+	}
+	selected, allowed := chooseLoginBranch(w, r, db, user, req.BranchID)
+	if !allowed {
+		return
+	}
 	tokens, err := h.authService.StartSession(db, &user, false)
 	if err != nil {
 		log.Error("pin_login_failed", "reason", "token_generation", "error", err)
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to generate tokens"})
 		return
 	}
+	if recordLogin(h.db, h.authService, tokens, r.RemoteAddr, selected) != nil {
+		writeJSON(w, 403, ErrorResponse{Error: "access restricted"})
+		return
+	}
 	db.Model(&user).Update("last_login", time.Now())
 	db.Exec("UPDATE "+clinicDeviceTbl+" SET last_used_at = now() WHERE id = ?", d.ID)
 	log.Info("pin_login_success", "user_id", user.ID, "clinic", user.Zip)
-	writeJSON(w, http.StatusOK, LoginResponse{AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken})
+	writeJSON(w, http.StatusOK, LoginResponse{Branch: selected, AccessToken: tokens.AccessToken, RefreshToken: tokens.RefreshToken})
 }
 
 // --- Managing your own PIN (account settings) ---

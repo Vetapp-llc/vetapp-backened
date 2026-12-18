@@ -1295,6 +1295,19 @@ var references = map[string][][2]string{
 	"homepro": {{"pro", "pruuid"}},
 }
 
+// privateReferences are the app-only tables (vetapp_private) that hold a
+// synced row's id. They have no foreign keys to the legacy tables, so a
+// relocated row's id is carried over here by hand.
+var privateReferences = map[string][][2]string{
+	"vaccination": {{"procedure_details", "procedure_id"}, {"visit_lines", "procedure_id"},
+		{"visit_completion", "procedure_id"}, {"stock_usage", "procedure_id"}, {"alerts", "procedure_id"}},
+	"operationdate": {{"booking_branch", "appointment"}, {"visit_start", "appointment"}, {"alerts", "appointment"}},
+	"paymethod":     {{"collections", "payment_id"}, {"collections", "card_payment_id"}},
+	"memberlogin_members": {{"team", "vet_id"}, {"login_log", "member"}, {"expenses", "member"},
+		{"visit_completion", "member"}, {"visit_start", "member"}, {"credentials", "vet"},
+		{"branch_grants", "user_id"}, {"clinic_recovery", "member"}},
+}
+
 var relocatable = []string{"vaccination", "pets", "memberlogin_members", "paymethod", "shop", "prices",
 	"eals", "alergy", "operationdate", "homepro", "pro", "analysefile", "payments_ipay"}
 
@@ -1383,20 +1396,28 @@ func relocateRow(pg *sql.DB, table string, id int64) (int64, error) {
 	if _, err := tx.Exec(fmt.Sprintf(`UPDATE %q SET id = $1 WHERE id = $2`, table), newID, id); err != nil {
 		return 0, err
 	}
-	for _, ref := range references[table] {
+	type ref struct{ schema, table, column string }
+	var refs []ref
+	for _, r := range references[table] {
+		refs = append(refs, ref{"public", r[0], r[1]})
+	}
+	for _, r := range privateReferences[table] {
+		refs = append(refs, ref{"vetapp_private", r[0], r[1]})
+	}
+	for _, ref := range refs {
 		var dataType string
-		if err := tx.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_schema = 'public' AND table_name = $1 AND column_name = $2`,
-			ref[0], ref[1]).Scan(&dataType); err != nil {
+		if err := tx.QueryRow(`SELECT data_type FROM information_schema.columns WHERE table_schema = $1 AND table_name = $2 AND column_name = $3`,
+			ref.schema, ref.table, ref.column).Scan(&dataType); err != nil {
 			continue // referencing table not present
 		}
-		q := fmt.Sprintf(`UPDATE %q SET %q = $1 WHERE %q = $2`, ref[0], ref[1], ref[1])
+		q := fmt.Sprintf(`UPDATE %q.%q SET %q = $1 WHERE %q = $2`, ref.schema, ref.table, ref.column, ref.column)
 		if dataType == "text" || strings.HasPrefix(dataType, "character") {
 			_, err = tx.Exec(q, fmt.Sprint(newID), fmt.Sprint(id))
 		} else {
 			_, err = tx.Exec(q, newID, id)
 		}
 		if err != nil {
-			return 0, fmt.Errorf("%s.%s: %w", ref[0], ref[1], err)
+			return 0, fmt.Errorf("%s.%s.%s: %w", ref.schema, ref.table, ref.column, err)
 		}
 	}
 	// A protection entry under the old id would make every future sync

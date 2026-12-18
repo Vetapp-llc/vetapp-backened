@@ -3,6 +3,7 @@ package itest
 import (
 	"fmt"
 	"net/http"
+	"strings"
 	"testing"
 
 	"vetapp-backend/internal/models"
@@ -115,12 +116,18 @@ func TestPetUpdateAllowlist(t *testing.T) {
 func TestCertificatePicksLatestOfEachKind(t *testing.T) {
 	reset(t)
 	pid := fmt.Sprint(petA)
-	insertProc(t, models.Procedure{UUID: pid, TP: 1, SK: clinicB, Vac: "ცოფის საწინააღმდეგო ვაქცინა", VacN: "Rabisin", Ser: "OLD", Date: "2025-01-01"})
-	insertProc(t, models.Procedure{UUID: pid, TP: 1, SK: clinicB, Vac: "ცოფის საწინააღმდეგო ვაქცინა", VacN: "Nobivac Rabies", Ser: "NEW", Date: "2026-01-01"})
+	insertProc(t, models.Procedure{UUID: pid, TP: 1, SK: clinicA, Vac: "ცოფის საწინააღმდეგო ვაქცინა", VacN: "Rabisin", Ser: "OLD", Date: "2025-01-01"})
+	insertProc(t, models.Procedure{UUID: pid, TP: 1, SK: clinicA, Vac: "ცოფის საწინააღმდეგო ვაქცინა", VacN: "Nobivac Rabies", Ser: "NEW", Date: "2026-01-01"})
 	insertProc(t, models.Procedure{UUID: pid, TP: 1, SK: clinicA, Vac: "კომპლექსური ვაქცინა", VacN: "Eurican DHPPi2-L", Date: "2026-02-01"})
 	insertProc(t, models.Procedure{UUID: pid, TP: 12, SK: clinicA, Deh: "Drontal", Date: "2026-03-01"})
 	insertProc(t, models.Procedure{UUID: pid, TP: 101, SK: clinicA, Vac: "სტომატოლოგია", Date: "2026-04-01"}) // dentistry: not on a certificate
 
+	insertProc(t, models.Procedure{UUID: pid, TP: 1, SK: clinicB, Vac: "ცოფის საწინააღმდეგო ვაქცინა", VacN: "OtherHospital", Ser: "PRIVATE", Date: "2026-05-01"})
+	own := call(t, owner, "GET", fmt.Sprintf("/api/owner/pets/%d/procedures", petA), nil)
+	expect(t, own, 200)
+	if !strings.Contains(string(own.Body), "OtherHospital") || !strings.Contains(string(own.Body), "Nobivac Rabies") {
+		t.Fatal("owner history missing a hospital")
+	}
 	r := call(t, vetA, "GET", fmt.Sprintf("/api/pets/%d/certificate", petA), nil)
 	expect(t, r, http.StatusOK)
 	var c struct {

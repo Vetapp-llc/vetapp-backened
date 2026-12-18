@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"net/http"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -12,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // ProcedureHandler handles medical procedure endpoints.
@@ -28,44 +30,50 @@ func NewProcedureHandler(db *gorm.DB) *ProcedureHandler {
 
 // CreateProcedureRequest is the request body for creating a procedure.
 type CreateProcedureRequest struct {
-	UUID   string `json:"uuid" validate:"required"`
-	TP     int    `json:"tp" validate:"required,min=1"`
-	Date   string `json:"date"`
-	Date2  string `json:"date2"`
-	Date3  string `json:"date3"`
-	TPName string `json:"tpname"`
-	Vac    string `json:"vac"`
-	VacN   string `json:"vacn"`
-	Phone  string `json:"phone"`
-	Price  string `json:"price"`
-	PName  string `json:"pname"`
-	Owner  string `json:"owner"`
-	OwnerN string `json:"ownern"`
-	Anam   string `json:"anam"`
-	Diagn  string `json:"diagn"`
-	Nout   string `json:"nout"`
-	Koment string `json:"koment"`
-	Coment string `json:"coment"`
-	Dani   string `json:"dani"`
-	Ser    string `json:"ser"`
-	Deh    string `json:"deh"`
-	Vac1   string `json:"vac1"`
-	Vac2   string `json:"vac2"`
-	Vac3   string `json:"vac3"`
-	Vac4   string `json:"vac4"`
-	Vac5   string `json:"vac5"`
-	Vac6   string `json:"vac6"`
-	Vac7   string `json:"vac7"`
-	Vac8   string `json:"vac8"`
-	Vac9   string `json:"vac9"`
-	Test1  string `json:"test1"`
-	Test2  string `json:"test2"`
-	Test3  string `json:"test3"`
-	Test4  string `json:"test4"`
-	Test5  string `json:"test5"`
-	Test6  string `json:"test6"`
-	Test7  string `json:"test7"`
-	Test8  string `json:"test8"`
+	VisitStart string `json:"visitStart"`
+	VisitEnd   string `json:"visitEnd"`
+	JointVet   string `json:"jointVet"`
+
+	VisitKey string             `json:"visitKey"`
+	Lines    []models.VisitLine `json:"lines"`
+	UUID     string             `json:"uuid" validate:"required"`
+	TP       int                `json:"tp" validate:"required,min=1"`
+	Date     string             `json:"date"`
+	Date2    string             `json:"date2"`
+	Date3    string             `json:"date3"`
+	TPName   string             `json:"tpname"`
+	Vac      string             `json:"vac"`
+	VacN     string             `json:"vacn"`
+	Phone    string             `json:"phone"`
+	Price    string             `json:"price"`
+	PName    string             `json:"pname"`
+	Owner    string             `json:"owner"`
+	OwnerN   string             `json:"ownern"`
+	Anam     string             `json:"anam"`
+	Diagn    string             `json:"diagn"`
+	Nout     string             `json:"nout"`
+	Koment   string             `json:"koment"`
+	Coment   string             `json:"coment"`
+	Dani     string             `json:"dani"`
+	Ser      string             `json:"ser"`
+	Deh      string             `json:"deh"`
+	Vac1     string             `json:"vac1"`
+	Vac2     string             `json:"vac2"`
+	Vac3     string             `json:"vac3"`
+	Vac4     string             `json:"vac4"`
+	Vac5     string             `json:"vac5"`
+	Vac6     string             `json:"vac6"`
+	Vac7     string             `json:"vac7"`
+	Vac8     string             `json:"vac8"`
+	Vac9     string             `json:"vac9"`
+	Test1    string             `json:"test1"`
+	Test2    string             `json:"test2"`
+	Test3    string             `json:"test3"`
+	Test4    string             `json:"test4"`
+	Test5    string             `json:"test5"`
+	Test6    string             `json:"test6"`
+	Test7    string             `json:"test7"`
+	Test8    string             `json:"test8"`
 	// VetName is the member id of the vet who performed the procedure,
 	// chosen from the clinic's staff (PHP's "ვეტერინარი" dropdown).
 	// Defaults to the caller. Must be a vet at the caller's clinic.
@@ -78,6 +86,13 @@ type CreateProcedureRequest struct {
 	// Chip is the microchip number for tp=115. It is written to the pet
 	// record as well as the procedure (PHP stores it in `coment` too).
 	Chip string `json:"chip"`
+	// Expiry, Quantity and Unit are the drug's expiry date (YYYY-MM-DD)
+	// and the amount given ("1", "0.5") in one of the units listed for the
+	// type (procedureUnits). Vaccination, dehelminization and
+	// ectoparasite prevention only.
+	Expiry   string `json:"expiry"`
+	Quantity string `json:"quantity"`
+	Unit     string `json:"unit"`
 }
 
 // ProcedureTypeItem represents a procedure type option.
@@ -159,6 +174,9 @@ func (h *ProcedureHandler) List(w http.ResponseWriter, r *http.Request) {
 	// Unpaid only — the "today's unpaid items" panel on the PHP pet page.
 	if r.URL.Query().Get("unpaid") == "1" {
 		query = query.Where("phone = ?", "0")
+		if branch := branchOf(r); branch != "" {
+			query = query.Where("(vetapp_branch='' OR vetapp_branch=?)", branch)
+		}
 	}
 
 	// Paginated: unbounded, this returned every procedure the clinic
@@ -174,6 +192,10 @@ func (h *ProcedureHandler) List(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch procedures"})
 		return
 	}
+	if err := attachProcedureDetails(h.db, procedures); err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to fetch procedures"})
+		return
+	}
 
 	writeJSON(w, http.StatusOK, NewPaginatedResponse(procedures, total, page))
 }
@@ -182,7 +204,7 @@ func (h *ProcedureHandler) List(w http.ResponseWriter, r *http.Request) {
 // clinic. A procedure at another clinic is reported as not found.
 func (h *ProcedureHandler) findOwnProcedure(r *http.Request, id string) (models.Procedure, bool) {
 	var proc models.Procedure
-	err := ownedByCaller(h.db, r, "sk").Where("id = ?", id).First(&proc).Error
+	err := clinicalAccess(ownedByCaller(h.db, r, "sk"), r).Where("id = ?", id).First(&proc).Error
 	return proc, err == nil
 }
 
@@ -199,6 +221,10 @@ func (h *ProcedureHandler) Get(w http.ResponseWriter, r *http.Request) {
 	proc, ok := h.findOwnProcedure(r, chi.URLParam(r, "id"))
 	if !ok {
 		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: "procedure not found"})
+		return
+	}
+	if err := attachOne(h.db, &proc); err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load procedure"})
 		return
 	}
 	writeJSON(w, http.StatusOK, proc)
@@ -290,12 +316,35 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	details, err := cleanProcedureDetails(req.TP, req.Expiry, req.Quantity, req.Unit)
+	if err != nil {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: err.Error()})
+		return
+	}
+
+	if details.Expiry != "" && details.Expiry < req.Date {
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "expiry precedes procedure date"})
+		return
+	}
 	vetName, ok := clinicVet(h.db, claims.Zip, claims.UserID, req.VetName)
 	if !ok {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "vet is not a member of this clinic"})
 		return
 	}
 
+	if req.VisitStart != "" || req.VisitEnd != "" {
+		if len(req.VisitStart) != 5 || len(req.VisitEnd) != 5 || minuteOfDay(req.VisitStart) < 0 || minuteOfDay(req.VisitEnd) <= minuteOfDay(req.VisitStart) {
+			writeJSON(w, 400, ErrorResponse{Error: "invalid visit interval"})
+			return
+		}
+	}
+	if req.JointVet != "" {
+		joint, valid := clinicVet(h.db, claims.Zip, claims.UserID, req.JointVet)
+		if !valid || joint == vetName || req.JointVet != joint {
+			writeJSON(w, 400, ErrorResponse{Error: "invalid second veterinarian"})
+			return
+		}
+	}
 	chip := strings.TrimSpace(req.Chip)
 	if req.TP == tpMicrochip {
 		if chip == "" {
@@ -309,7 +358,28 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 		req.Coment = chip
 	}
 
-	proc := models.Procedure{
+	if req.TP == 11 || req.TP == 12 {
+		products := []string{req.Vac, req.Deh}
+		if req.TP == 11 {
+			products = []string{req.Vac, req.Vac1, req.Vac2, req.Vac3, req.Vac4, req.Vac5, req.Vac6, req.Vac7, req.Vac8, req.Vac9}
+		}
+		hasProduct := false
+		for _, product := range products {
+			if v := strings.TrimSpace(product); v != "" && v != "სხვა" {
+				hasProduct = true
+				break
+			}
+		}
+		if !hasProduct {
+			writeJSON(w, 400, ErrorResponse{Error: "product is required"})
+			return
+		}
+	}
+	if err := checkClinicalFields(req.TP, pet.Pet, map[string]any{"vac": req.Vac, "vacn": req.VacN, "date2": req.Date2, "ser": req.Ser, "coment": req.Coment}); err != nil {
+		writeJSON(w, 400, ErrorResponse{Error: err.Error()})
+		return
+	}
+	proc := models.Procedure{VisitStart: req.VisitStart, VisitEnd: req.VisitEnd, JointVet: req.JointVet, Branch: branchOf(r),
 		UUID:       strconv.Itoa(int(pet.ID)),
 		TP:         req.TP,
 		Date:       req.Date,
@@ -360,7 +430,7 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var replayed bool
-	err := h.db.Transaction(func(tx *gorm.DB) error {
+	err = h.db.Transaction(func(tx *gorm.DB) error {
 		prior, err := claimIdempotency(tx, r, "procedures", req)
 		if err != nil {
 			return err
@@ -369,24 +439,47 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 			replayed = true
 			return tx.First(&proc, prior).Error
 		}
+		if err := priceVisit(tx, &proc, req); err != nil {
+			return err
+		}
 		if err := tx.Create(&proc).Error; err != nil {
+			return err
+		}
+		if err := syncStock(tx, proc, "clinical", medicine(proc, details), false); err != nil {
+			return err
+		}
+		if err := syncStock(tx, proc, "lines", stockLines(proc.Lines), false); err != nil {
+			return err
+		}
+		if err := saveVisitLines(tx, proc); err != nil {
 			return err
 		}
 		if err := recordIdempotency(tx, r, proc.ID); err != nil {
 			return err
 		}
+		if !details.empty() {
+			if err := saveProcedureDetails(tx, proc.ID, details); err != nil {
+				return err
+			}
+		}
 		switch req.TP {
 		case tpMicrochip:
-			return tx.Model(&models.Pet{}).Where("id = ?", pet.ID).
+			// A backfilled procedure belongs in history, but must not replace a newer chip.
+			return tx.Model(&models.Pet{}).Where("id = ? AND (COALESCE(chipd, '') = '' OR chipd <= ?)", pet.ID, req.Date).
 				Updates(map[string]interface{}{"chip": chip, "chipd": req.Date}).Error
 		case tpSterilisation:
 			if req.Vac != "" {
-				return tx.Model(&models.Pet{}).Where("id = ?", pet.ID).
+				return tx.Model(&models.Pet{}).Where("id = ? AND (COALESCE(castdate,'')='' OR castdate<=?)", pet.ID, req.Date).
 					Updates(map[string]interface{}{"cast": req.Vac, "castdate": req.Date}).Error
 			}
 		}
 		return nil
 	})
+	var inputErr badRequestError
+	if errors.As(err, &inputErr) {
+		writeJSON(w, 400, ErrorResponse{Error: inputErr.Error()})
+		return
+	}
 	if errors.Is(err, errIdempotencyMismatch) {
 		writeJSON(w, http.StatusConflict, ErrorResponse{Error: err.Error()})
 		return
@@ -397,6 +490,10 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if replayed && err == nil {
+		if err := attachOne(h.db, &proc); err != nil {
+			writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load procedure"})
+			return
+		}
 		writeJSON(w, http.StatusCreated, proc)
 		return
 	}
@@ -407,6 +504,7 @@ func (h *ProcedureHandler) Create(w http.ResponseWriter, r *http.Request) {
 	}
 
 	log.Info("procedure_created", "id", proc.ID, "type", proc.TP, "type_name", proc.TPName, "pet_id", proc.UUID)
+	proc.Expiry, proc.Quantity, proc.Unit = details.Expiry, details.Quantity, details.Unit
 
 	writeJSON(w, http.StatusCreated, proc)
 }
@@ -460,6 +558,10 @@ func (h *ProcedureHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
+	if err := checkClinicalFields(proc.TP, proc.PetSpecies, updates); err != nil {
+		writeJSON(w, 400, ErrorResponse{Error: err.Error()})
+		return
+	}
 	if d, ok := updates["date"].(string); ok && !isISODate(d) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "date must be YYYY-MM-DD"})
 		return
@@ -471,7 +573,7 @@ func (h *ProcedureHandler) Update(w http.ResponseWriter, r *http.Request) {
 		}
 		updates["date3"] = legacyDate3(d2)
 	}
-	if price, ok := updates["price"].(string); ok && price != "" && !isMoney(price) {
+	if price, ok := updates["price"].(string); ok && !isMoney(price) {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "price must be a number, e.g. 40 or 12.50"})
 		return
 	}
@@ -485,9 +587,34 @@ func (h *ProcedureHandler) Update(w http.ResponseWriter, r *http.Request) {
 			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "vet is not a member of this clinic"})
 			return
 		}
+		if vet == proc.JointVet {
+			writeJSON(w, 400, ErrorResponse{Error: "duplicate veterinarian"})
+			return
+		}
 		updates["vetname"] = vet
 	}
-	if len(updates) == 0 {
+	// expiry / quantity / unit live in procedure_details; a request may
+	// send any of them and the others keep their stored value.
+	detailEdits := map[string]string{}
+	for _, k := range []string{"expiry", "quantity", "unit"} {
+		v, present := body[k]
+		if !present {
+			continue
+		}
+		str, isString := v.(string)
+		if !isString {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: k + " must be a string"})
+			return
+		}
+		detailEdits[k] = str
+	}
+	if len(detailEdits) > 0 && (detailEdits["expiry"] != "" || detailEdits["quantity"] != "" || detailEdits["unit"] != "") {
+		if _, ok := procedureUnits[proc.TP]; !ok {
+			writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: errNoDetails.Error()})
+			return
+		}
+	}
+	if len(updates) == 0 && len(detailEdits) == 0 {
 		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: "no editable fields in request"})
 		return
 	}
@@ -495,25 +622,123 @@ func (h *ProcedureHandler) Update(w http.ResponseWriter, r *http.Request) {
 	// PHP's update pages stamp who changed the record and when.
 	updates["name"] = todayGeorgia() + " _ " + claims.FirstName
 
-	// A price change applies only while the record is still unpaid —
-	// checked in the UPDATE itself, so a payment committing between the
-	// read above and this write cannot be followed by a price change.
-	q := h.db.Model(&models.Procedure{}).Where("id = ?", proc.ID)
-	if price, ok := updates["price"].(string); ok {
-		// Allowed only while unpaid, or when the stored price already is
-		// this value — decided on the row as it is now, not as read above.
-		q = q.Where("(phone <> ? OR price = ?)", "1", price)
-	}
-	res := q.Updates(updates)
-	if res.Error != nil {
+	errPaidPrice := errors.New("a paid procedure's price cannot change")
+	errGone := errors.New("procedure not found")
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		// Lock the procedure row first — the same order Delete takes its
+		// locks in — so two edits of the details cannot both start from
+		// "no details yet" and an edit racing a delete cannot deadlock.
+		var locked []models.Procedure
+		if err := tx.Model(&models.Procedure{}).Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where("id = ?", proc.ID).Find(&locked).Error; err != nil {
+			return err
+		}
+		if len(locked) == 0 {
+			return errGone
+		}
+		if vet, ok := updates["vetname"].(string); ok && locked[0].Phone == "1" && vet != locked[0].VetName {
+			return badRequest("a paid procedure’s veterinarian cannot change")
+		}
+		date, dateChanged := updates["date"].(string)
+		if !dateChanged {
+			date = locked[0].Date
+		}
+		var before procedureDetails
+		if len(detailEdits) > 0 || dateChanged {
+			cur, err := loadProcedureDetails(tx, proc.ID)
+			if err != nil {
+				return err
+			}
+			before = cur
+			if v, ok := detailEdits["expiry"]; ok {
+				cur.Expiry = v
+			}
+			if v, ok := detailEdits["quantity"]; ok {
+				cur.Quantity = v
+			}
+			if v, ok := detailEdits["unit"]; ok {
+				cur.Unit = v
+			}
+			clean, err := cleanProcedureDetails(proc.TP, cur.Expiry, cur.Quantity, cur.Unit)
+			if err != nil {
+				return err
+			}
+			if clean.Expiry != "" && clean.Expiry < date {
+				return badRequest("expiry precedes procedure date")
+			}
+			if err := saveProcedureDetails(tx, proc.ID, clean); err != nil {
+				return err
+			}
+		}
+		// A price change applies only while the record is still unpaid —
+		// checked in the UPDATE itself, so a payment committing between the
+		// read above and this write cannot be followed by a price change.
+		q := tx.Model(&models.Procedure{}).Where("id = ?", proc.ID)
+		if price, ok := updates["price"].(string); ok {
+			var attached int64
+			if err := tx.Table("vetapp_private.visit_lines").Where("procedure_id = ? AND jsonb_typeof(lines) = 'array' AND lines <> '[]'::jsonb", proc.ID).Count(&attached).Error; err != nil {
+				return err
+			}
+			if attached > 0 && price != proc.Price {
+				return badRequest("cannot override total including supplies")
+			}
+			// Allowed only while unpaid, or when the stored price already is
+			// this value — decided on the row as it is now, not as read above.
+			q = q.Where("(phone <> ? OR price = ?)", "1", price)
+		}
+		res := q.Updates(updates)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errPaidPrice
+		}
+		if _, ok := procedureUnits[proc.TP]; ok {
+			var now models.Procedure
+			if err := tx.First(&now, proc.ID).Error; err != nil {
+				return err
+			}
+			d, err := loadProcedureDetails(tx, proc.ID)
+			if err != nil {
+				return err
+			}
+			if len(detailEdits) == 0 && !dateChanged {
+				before = d
+			}
+			if now.Date != locked[0].Date || !slices.Equal(medicine(locked[0], before), medicine(now, d)) {
+				if err := syncStock(tx, now, "clinical", medicine(now, d), true); err != nil {
+					return err
+				}
+			}
+		}
+		if dateChanged || updates["coment"] != nil || updates["vac"] != nil {
+			return refreshClinicalSummary(tx, locked[0])
+		}
+		return nil
+	})
+	var bad badRequestError
+	switch {
+	case errors.As(err, &bad):
+		writeJSON(w, http.StatusBadRequest, ErrorResponse{Error: bad.Error()})
+		return
+	case errors.Is(err, errPaidPrice):
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: errPaidPrice.Error()})
+		return
+	case errors.Is(err, errGone):
+		writeJSON(w, http.StatusNotFound, ErrorResponse{Error: errGone.Error()})
+		return
+	case err != nil:
 		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to update procedure"})
 		return
 	}
-	if res.RowsAffected == 0 {
-		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "a paid procedure's price cannot change"})
+	if err := h.db.First(&proc, proc.ID).Error; err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load procedure"})
 		return
 	}
-	h.db.First(&proc, proc.ID)
+	if err := attachOne(h.db, &proc); err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to load procedure"})
+		return
+	}
 
 	writeJSON(w, http.StatusOK, proc)
 }
@@ -543,14 +768,33 @@ func (h *ProcedureHandler) Delete(w http.ResponseWriter, r *http.Request) {
 	}
 
 	// Conditional on still being unpaid, so a payment racing this delete
-	// cannot lose a paid row.
-	res := h.db.Where("id = ? AND phone <> ?", proc.ID, "1").Delete(&models.Procedure{})
-	if res.Error != nil {
-		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to delete procedure"})
+	// cannot lose a paid row. The app-only details go with it.
+	errPaid := errors.New("paid procedures cannot be deleted")
+	err := h.db.Transaction(func(tx *gorm.DB) error {
+		var removed models.Procedure
+		res := tx.Clauses(clause.Returning{}).Where("id = ? AND phone <> ?", proc.ID, "1").Delete(&removed)
+		if res.Error != nil {
+			return res.Error
+		}
+		if res.RowsAffected == 0 {
+			return errPaid
+		}
+		for _, source := range []string{"clinical", "lines"} {
+			if err := syncStock(tx, removed, source, nil, false); err != nil {
+				return err
+			}
+		}
+		if err := refreshClinicalSummary(tx, removed); err != nil {
+			return err
+		}
+		return removeProcedureData(tx, proc.ID)
+	})
+	if errors.Is(err, errPaid) {
+		writeJSON(w, http.StatusConflict, ErrorResponse{Error: errPaid.Error()})
 		return
 	}
-	if res.RowsAffected == 0 {
-		writeJSON(w, http.StatusConflict, ErrorResponse{Error: "paid procedures cannot be deleted"})
+	if err != nil {
+		writeJSON(w, http.StatusInternalServerError, ErrorResponse{Error: "failed to delete procedure"})
 		return
 	}
 

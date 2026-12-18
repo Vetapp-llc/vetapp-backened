@@ -96,12 +96,15 @@ func RequireClinicAdmin(db *gorm.DB) func(http.Handler) http.Handler {
 				return
 			}
 			tx := db.WithContext(r.Context())
-			role, err := clinicRole(tx, claims.UserID, claims.Zip)
+			role, err := requestRole(tx, r)
 			if err != nil {
 				writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "try again later"})
 				return
 			}
-			if claims.GroupID != models.RoleVet || role == "" {
+			if localAdmin(r) && !strings.HasPrefix(r.URL.Path, "/api/stats/clinic") && !strings.HasPrefix(r.URL.Path, "/api/prices") && !strings.HasPrefix(r.URL.Path, "/api/payments/") {
+				role = ""
+			}
+			if claims.GroupID != models.RoleVet && claims.GroupID != models.RoleEmployee || role == "" {
 				writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "only the clinic owner or a clinic admin can open this", Code: codeClinicAdminOnly})
 				return
 			}
@@ -151,6 +154,7 @@ func maskEmail(email string) string {
 // --- Status ---
 
 type AdminModeStatus struct {
+	Branch string `json:"branch,omitempty"`
 	// owner, admin, platform, or "" for a vet who cannot unlock.
 	Role          string     `json:"role"`
 	Unlocked      bool       `json:"unlocked"`
@@ -165,15 +169,18 @@ func (h *AuthHandler) adminModeStatus(r *http.Request) (AdminModeStatus, error) 
 		return AdminModeStatus{Role: clinicRolePlatform, Unlocked: true}, nil
 	}
 	var st AdminModeStatus
-	if claims.GroupID != models.RoleVet {
+	if claims.GroupID != models.RoleVet && claims.GroupID != models.RoleEmployee {
 		return st, nil
 	}
 	db := h.db.WithContext(r.Context())
-	role, err := clinicRole(db, claims.UserID, claims.Zip)
+	role, err := requestRole(db, r)
 	if err != nil || role == "" {
 		return st, err
 	}
 	st.Role = role
+	if localAdmin(r) {
+		st.Branch = branchOf(r)
+	}
 	var user models.User
 	if err := db.Select("id", "email", "phone").Take(&user, claims.UserID).Error; err != nil {
 		return st, err
@@ -229,11 +236,11 @@ func (h *AuthHandler) AdminModeCode(w http.ResponseWriter, r *http.Request) {
 	log := middleware.RequestLogger(r)
 	claims := middleware.GetClaims(r)
 	db := h.db.WithContext(r.Context())
-	if claims.GroupID != models.RoleVet {
+	if claims.GroupID != models.RoleVet && claims.GroupID != models.RoleEmployee {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "clinic account required", Code: codeClinicAdminOnly})
 		return
 	}
-	role, err := clinicRole(db, claims.UserID, claims.Zip)
+	role, err := requestRole(db, r)
 	if err != nil {
 		writeJSON(w, http.StatusServiceUnavailable, ErrorResponse{Error: "try again later"})
 		return
@@ -353,7 +360,7 @@ func (h *AuthHandler) AdminModeUnlock(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	db := h.db.WithContext(r.Context())
-	if role, err := clinicRole(db, claims.UserID, claims.Zip); err != nil || role == "" || claims.GroupID != models.RoleVet {
+	if role, err := requestRole(db, r); err != nil || role == "" || claims.GroupID != models.RoleVet && claims.GroupID != models.RoleEmployee {
 		writeJSON(w, http.StatusForbidden, ErrorResponse{Error: "only the clinic owner or a clinic admin can unlock admin mode", Code: codeClinicAdminOnly})
 		return
 	}

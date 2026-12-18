@@ -187,3 +187,15 @@ func TestOwnerTransferPushRegistration(t *testing.T) {
 		t.Fatal("device still registered after logout")
 	}
 }
+
+func TestAlphanumericRecipientAndLogin(t *testing.T) {
+	reset(t)
+	addOwner2(t)
+	must(t, db.Model(&models.User{}).Where("id=?", owner2).Update("last_name", "Ab12345").Error)
+	expect(t, call(t, 0, "POST", "/api/auth/login", map[string]string{"email": "ab12345", "password": "secret-pass-2"}), 200)
+	path := "/api/owner/transfer-recipient?personal_id=AB12345"
+	expect(t, call(t, owner, "GET", path, nil), 200)
+	expect(t, call(t, owner2, "GET", path, nil), 400)
+	must(t, db.Create(&models.User{ID: 9011, LastName: "AB12345", Email: "duplicate@test.ge", GroupID: models.RoleOwner, Status: "T"}).Error)
+	expect(t, call(t, owner, "GET", path, nil), 404)
+}

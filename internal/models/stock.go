@@ -4,13 +4,17 @@ import "time"
 
 // ShopProduct is one product in a clinic's stock (migration 020).
 type ShopProduct struct {
-	ID        uint      `gorm:"primaryKey" json:"id"`
-	Zip       string    `json:"-"`
-	Name      string    `json:"name"`
-	Quantity  int       `json:"quantity"`
-	UnitPrice string    `gorm:"type:numeric(12,2)" json:"unitPrice"`
-	CreatedAt time.Time `json:"-"`
-	UpdatedAt time.Time `json:"-"`
+	Branch       string    `gorm:"column:vetapp_branch" json:"-"`
+	Serial       string    `json:"serial"`
+	Expiry       string    `json:"expiry"`
+	ID           uint      `gorm:"primaryKey" json:"id"`
+	Zip          string    `json:"-"`
+	Name         string    `json:"name"`
+	ClinicalUnit string    `json:"clinicalUnit"`
+	Quantity     float64   `json:"quantity"`
+	UnitPrice    string    `gorm:"type:numeric(12,2)" json:"unitPrice"`
+	CreatedAt    time.Time `json:"-"`
+	UpdatedAt    time.Time `json:"-"`
 }
 
 func (ShopProduct) TableName() string { return "shop_products" }
